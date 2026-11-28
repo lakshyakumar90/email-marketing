@@ -139,6 +139,15 @@ export function createEmailSendWorker() {
         }
       }
 
+      // Verify public tracking reachability before consuming quota or submitting email.
+      const trackingUrl = sender.trackingDomain ? `https://${sender.trackingDomain}` : WORKER_ENV.defaultTrackingBaseUrl;
+      if (campaign.trackOpens || campaign.trackClicks) {
+        const url = new URL(trackingUrl);
+        if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Tracked campaigns require a public tracking URL');
+        const response = await fetch(`${trackingUrl.replace(/\/$/, '')}/health`, {signal: AbortSignal.timeout(10000)});
+        if (!response.ok || (await response.json() as {service?: string}).service !== 'mailforge-tracking-edge') throw new Error('Public tracking endpoint is unavailable; email was not sent');
+      }
+
       // Atomic Redis daily quota check
       const today = new Date().toISOString().slice(0, 10);
       const quotaKey = `sender:${sender.id}:sent:${today}`;
