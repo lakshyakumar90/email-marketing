@@ -33,11 +33,26 @@ export interface SenderItem {
   provider: 'gmail' | 'outlook' | 'smtp' | 'ses';
   fromName: string;
   fromEmail: string;
-  sentToday: number;
-  dailyCap: number;
+  trackingDomain: string | null;
+  dailyLimit: number;
+  warmupEnabled: boolean;
+  warmupPlanId: string | null;
   warmupDay: number;
-  warmupPlanName: string;
   healthScore: number;
+  isActive: boolean;
+  createdAt: string;
+  sentToday: number;
+}
+
+export interface SenderVerification {
+  connection: { ok: boolean; error?: string };
+  dns: {
+    domain: string;
+    hasSpf: boolean;
+    hasDmarc: boolean;
+    spfRecord: string | null;
+    dmarcRecord: string | null;
+  };
 }
 
 export interface ReplyItem {
