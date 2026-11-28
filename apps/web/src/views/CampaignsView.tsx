@@ -53,6 +53,7 @@ import {
   useWorkspace,
   type CampaignRecord,
   type CampaignRecipientRecord,
+  type LeadRecord,
 } from '../lib/store';
 
 function pct(part: number, total: number): string {
@@ -251,7 +252,7 @@ export function CampaignsView() {
       .filter((s) => s.includes('@'));
 
     const existingLeadEmails = new Set(leads.map((l) => l.email.toLowerCase()));
-    const brandNewLeads = [];
+    const brandNewLeads: LeadRecord[] = [];
 
     for (const emailAddr of parsedEmails) {
       const sndEmail =
