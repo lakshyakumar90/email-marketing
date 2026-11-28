@@ -1,0 +1,150 @@
+import { randomUUID } from 'node:crypto';
+import {
+  campaignRecipients,
+  campaigns,
+  leads,
+  senderAccounts,
+  templates,
+  warmupPlans,
+} from '@mailforge/db';
+import {
+  buildRfc8058Unsubscribe,
+  injectTracking,
+  renderPersonalization,
+  resolveSpintax,
+} from '@mailforge/email-engine';
+import { createEmailProvider } from '@mailforge/providers';
+import {
+  decryptSecret,
+  QUEUE_NAMES,
+  resolveWarmupDailyCap,
+  type ProviderType,
+} from '@mailforge/shared';
+import { Worker, type Job } from 'bullmq';
+import { eq, sql } from 'drizzle-orm';
+import { bullConnection, db, emailSendQueue, redis, WORKER_ENV } from '../config';
+
+export function createEmailSendWorker() {
+  return new Worker(
+    QUEUE_NAMES.EMAIL_SEND,
+    async (job: Job<{ workspaceId: string; campaignId: string; recipientId: string }>) => {
+      const { workspaceId, campaignId, recipientId } = job.data;
+
+      const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, campaignId));
+      if (!campaign || campaign.status !== 'running') return;
+
+      const [recipient] = await db
+        .select()
+        .from(campaignRecipients)
+        .where(eq(campaignRecipients.id, recipientId));
+      if (!recipient || recipient.status !== 'queued' || !recipient.senderId) return;
+
+      const [[lead], [sender], [template]] = await Promise.all([
+        db.select().from(leads).where(eq(leads.id, recipient.leadId)),
+        db.select().from(senderAccounts).where(eq(senderAccounts.id, recipient.senderId)),
+        db.select().from(templates).where(eq(templates.id, campaign.templateId)),
+      ]);
+
+      if (!lead || lead.status !== 'active' || !sender || !sender.isActive || !template) return;
+
+      // Resolve effective daily send cap (custom warmup plan OR sender dailyLimit)
+      let effectiveCap = sender.dailyLimit;
+      if (sender.warmupEnabled && sender.warmupPlanId) {
+        const [plan] = await db
+          .select()
+          .from(warmupPlans)
+          .where(eq(warmupPlans.id, sender.warmupPlanId));
+        if (plan) {
+          effectiveCap = Math.min(effectiveCap, resolveWarmupDailyCap(plan, sender.warmupDay));
+        }
+      }
+
+      // Atomic Redis daily quota check
+      const today = new Date().toISOString().slice(0, 10);
+      const quotaKey = `sender:${sender.id}:sent:${today}`;
+      const currentCount = await redis.incr(quotaKey);
+      if (currentCount === 1) await redis.expire(quotaKey, 172_800);
+
+      if (currentCount > effectiveCap) {
+        await redis.decr(quotaKey);
+        await emailSendQueue.add('send-email-deferred', job.data, {
+          delay: 6 * 3600 * 1000,
+          attempts: 4,
+          backoff: { type: 'exponential', delay: 30_000 },
+        });
+        return;
+      }
+
+      // 1. Resolve deterministic spintax -> 2. Populate merge tags
+      const spunSubject = resolveSpintax(template.subject, recipient.id);
+      const spunBody = resolveSpintax(template.htmlContent, recipient.id);
+      const renderedSubject = renderPersonalization(spunSubject, lead, { escapeValues: false });
+      const renderedBody = renderPersonalization(spunBody, lead, { escapeValues: true });
+
+      const trackingBaseUrl = sender.trackingDomain
+        ? `https://${sender.trackingDomain}`
+        : WORKER_ENV.defaultTrackingBaseUrl;
+
+      // 3. Inject open pixel, click redirects & honeypot trap
+      const trackedHtml = injectTracking(renderedBody, {
+        trackingBaseUrl,
+        signingSecret: WORKER_ENV.signingSecret,
+        recipientId: recipient.id,
+        campaignId,
+        workspaceId,
+        trackOpens: campaign.trackOpens,
+        trackClicks: campaign.trackClicks,
+        enableHoneypot: campaign.enableHoneypot,
+      });
+
+      // 4. Generate RFC 8058 One-Click Unsubscribe headers
+      const unsubscribe = buildRfc8058Unsubscribe({
+        trackingBaseUrl,
+        signingSecret: WORKER_ENV.signingSecret,
+        recipientId: recipient.id,
+        campaignId,
+        workspaceId,
+        leadEmail: lead.email,
+      });
+
+      const senderDomain = sender.fromEmail.split('@')[1] ?? 'mailforge.local';
+      const messageIdHeader = `<mf-${recipient.id}-${randomUUID().slice(0, 8)}@${senderDomain}>`;
+
+      const rawCreds = JSON.parse(
+        decryptSecret(sender.encryptedCredentials, WORKER_ENV.encryptionKey),
+      ) as Record<string, unknown>;
+      const adapter = createEmailProvider(sender.provider as ProviderType, rawCreds);
+
+      const result = await adapter.send({
+        fromName: sender.fromName,
+        fromEmail: sender.fromEmail,
+        replyTo: sender.replyToEmail ?? sender.fromEmail,
+        toEmail: lead.email,
+        subject: renderedSubject,
+        html: trackedHtml,
+        messageIdHeader,
+        headers: {
+          'X-MailForge-Campaign': campaignId,
+          ...unsubscribe.headers,
+        },
+      });
+
+      await db
+        .update(campaignRecipients)
+        .set({
+          status: 'sent',
+          messageIdHeader,
+          providerMessageId: result.providerMessageId,
+          sentAt: result.acceptedAt,
+          deliveredAt: result.acceptedAt,
+        })
+        .where(eq(campaignRecipients.id, recipient.id));
+
+      await db
+        .update(campaigns)
+        .set({ sentCount: sql`${campaigns.sentCount} + 1` })
+        .where(eq(campaigns.id, campaignId));
+    },
+    { connection: bullConnection, concurrency: 20 },
+  );
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@mailforge/db",
+  "version": "1.0.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "migrate": "psql \"$DATABASE_URL\" -f sql/init.sql",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@mailforge/shared": "*",
+    "drizzle-orm": "^0.36.4",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.6",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.6.3"
+  }
+}

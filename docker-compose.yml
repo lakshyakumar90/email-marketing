@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mailforge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mailforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mailforge_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-mailforge}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./packages/db/sql/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mailforge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: mailforge-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: mailforge-mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025" # Local SMTP testing sink
+      - "8025:8025" # Web UI for inspecting sent emails & headers
+    environment:
+      MP_MAX_MESSAGES: 10000
+
+volumes:
+  pg_data:
+  redis_data:
