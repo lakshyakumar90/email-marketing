@@ -259,7 +259,7 @@ export function UniboxView() {
       </div>
 
       {/* Full-Height Split Pane */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12">
+      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 lg:grid-cols-12">
         {/* Left Thread List */}
         <div className="flex min-h-0 flex-col border-r border-border bg-card/50 lg:col-span-4">
           <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-2.5 text-xs text-muted-foreground">
@@ -342,7 +342,7 @@ export function UniboxView() {
         </div>
 
         {/* Right Full-Height Conversation Pane */}
-        <div className="flex min-h-0 flex-col bg-background lg:col-span-8">
+        <div className="flex min-h-0 min-w-0 flex-col bg-background lg:col-span-8">
           {!activeThread ? (
             <div className="flex flex-1 flex-col items-center justify-center p-10 text-muted-foreground">
               <MailOpen className="mb-2 h-8 w-8 opacity-40" />
@@ -402,7 +402,7 @@ export function UniboxView() {
               </div>
 
               {/* Scrollable Messages */}
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-6">
+              <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto p-6">
                 {activeThread.messages.map((msg) => (
                   <div
                     key={msg.id}
@@ -413,7 +413,7 @@ export function UniboxView() {
                   >
                     <div
                       className={cn(
-                        'max-w-2xl rounded-xl border px-4 py-3 text-sm leading-relaxed shadow-sm',
+                        'min-w-0 max-w-full w-fit lg:max-w-2xl rounded-xl border px-4 py-3 text-sm leading-relaxed shadow-sm',
                         msg.direction === 'outbound'
                           ? 'border-foreground/15 bg-primary text-primary-foreground'
                           : 'border-border bg-card text-card-foreground',
@@ -421,7 +421,7 @@ export function UniboxView() {
                     >
                       <div
                         className={cn(
-                          'mb-1.5 flex flex-wrap items-center justify-between gap-3 text-[11px]',
+                          'mb-1.5 flex flex-wrap [overflow-wrap:anywhere] items-center justify-between gap-3 text-[11px]',
                           msg.direction === 'outbound'
                             ? 'text-primary-foreground/75'
                             : 'text-muted-foreground',
@@ -442,7 +442,7 @@ export function UniboxView() {
                         const start = lines.findIndex(line => /^\s*>/.test(line) || /^On .+wrote:\s*$/.test(line) || /^From:\s+/.test(line) || /^-{3,}\s*Original Message/i.test(line));
                         const reply = start < 0 ? msg.body : lines.slice(0, start).join('\n').trimEnd();
                         const quoted = start < 0 ? '' : lines.slice(start).join('\n');
-                        return <><p className="whitespace-pre-wrap">{reply}</p>{quoted && <blockquote className="mt-4 whitespace-pre-wrap border-l-2 border-border pl-4 text-sm italic text-muted-foreground"><div className="mb-2 text-xs not-italic">Quoted email history</div>{quoted}</blockquote>}</>;
+                        return <><p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply}</p>{quoted && <blockquote className="mt-4 whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-border pl-4 text-sm italic text-muted-foreground"><div className="mb-2 text-xs not-italic">Quoted email history</div>{quoted}</blockquote>}</>;
                       })()}
                     </div>
                   </div>
