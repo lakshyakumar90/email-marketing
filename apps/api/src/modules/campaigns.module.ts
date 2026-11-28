@@ -67,7 +67,10 @@ export class CampaignsService {
       humanOpenCount: metrics.rows[0].opens,
       humanClickCount: metrics.rows[0].clicks,
       template: template ?? null,
-      recipients,
+      recipients: await Promise.all(recipients.map(async recipient => {
+        const result = await this.infra.pool.query(`SELECT count(*) FILTER (WHERE event_type='open' AND classification='human')::int AS "openCount", count(*) FILTER (WHERE event_type='click' AND classification='human')::int AS "clickCount", count(*) FILTER (WHERE classification <> 'human')::int AS "filteredCount" FROM tracking_events WHERE recipient_id=$1`, [recipient.id]);
+        return {...recipient, ...result.rows[0]};
+      })),
     };
   }
 

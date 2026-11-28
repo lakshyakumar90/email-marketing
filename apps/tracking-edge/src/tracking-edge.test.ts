@@ -97,11 +97,11 @@ describe('@mailforge/tracking-edge end-to-end bot defense & unsubscribe', () => 
       deliveredAt: new Date('2026-11-28T10:00:00Z'),
       eventAt: new Date('2026-11-28T10:00:02Z'),
     });
-    expect(sub5sBurst.isBot).toBe(true);
-    expect(sub5sBurst.reason).toContain('sub_5s_delivery_burst');
+    expect(sub5sBurst.isBot).toBe(false);
+    expect(sub5sBurst.reason).toBeNull();
   });
 
-  it('taints subsequent clicks when honeypot trap link was triggered by a security scanner', () => {
+  it('does not taint a later browser click after a scanner hits the honeypot', () => {
     const html = '<a href="https://acme.io/pricing">Pricing</a>';
     const tracked = injectTracking(html, {
       trackingBaseUrl: 'https://track.acme.io',
@@ -125,8 +125,14 @@ describe('@mailforge/tracking-edge end-to-end bot defense & unsubscribe', () => 
       eventAt: new Date('2026-11-28T10:02:00Z'),
       honeypotAlreadyTriggered: true,
     });
-    expect(verdict.classification).toBe('security_scanner');
-    expect(verdict.reason).toBe('honeypot_trap_triggered');
+    expect(verdict.classification).toBe('human');
+    expect(verdict.reason).toBeNull();
+  });
+
+  it('counts Gmail image proxy opens without labelling them Apple MPP', () => {
+    const verdict = classifyTrackingEvent({eventType: 'open', method: 'GET', userAgent: 'Mozilla/5.0 GoogleImageProxy', ipAddress: '66.249.1.1', headers: {}, eventAt: new Date()});
+    expect(verdict.isBot).toBe(false);
+    expect(verdict.classification).toBe('human');
   });
 
   it('catches multi-link 2-second burst crawls and Microsoft Defender SafeLinks headers', () => {

@@ -153,7 +153,8 @@ export function TemplateStudioView() {
   const [mode, setMode] = useState<'document' | 'code' | 'preview'>('document');
   const [includeUnsubscribe, setIncludeUnsubscribe] = useState(true);
   const [previewLeadId, setPreviewLeadId] = useState<string>(leads[0]?.id ?? '');
-  const [previewViewport, setPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [previewDark, setPreviewDark] = useState(false);
+  const [previewViewport, setPreviewViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [isDraggingImage, setIsDraggingImage] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -982,7 +983,9 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`;
               </div>
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg border border-border bg-muted p-0.5">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-muted p-0.5">
+              <Button size="sm" variant="outline" onClick={() => setPreviewDark(!previewDark)}>{previewDark ? 'Simulated dark' : 'Light preview'}</Button>
+              <Button size="sm" variant={previewViewport === 'tablet' ? 'default' : 'ghost'} onClick={() => setPreviewViewport('tablet')}>Tablet</Button>
               <Button
                 variant={previewViewport === 'desktop' ? 'default' : 'ghost'}
                 size="sm"
@@ -1004,8 +1007,9 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`;
 
           <div className="flex-1 overflow-y-auto bg-muted/40 p-6 md:p-10">
             <div
+              style={previewDark ? {filter: "invert(1) hue-rotate(180deg)"} : undefined}
               className={`mx-auto rounded-xl border border-border bg-white text-neutral-900 shadow-sm transition-all ${
-                previewViewport === 'mobile' ? 'max-w-[390px]' : 'max-w-[680px]'
+                previewViewport === 'mobile' ? 'max-w-[390px]' : previewViewport === 'tablet' ? 'max-w-[768px]' : 'max-w-[1024px]'
               }`}
             >
               <div className="border-b border-neutral-200 px-6 py-4">
@@ -1017,7 +1021,7 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`;
                 </div>
               </div>
               <div
-                className="doc-editor-canvas p-6 text-[15px] leading-relaxed text-neutral-800 md:p-8"
+                className="doc-editor-canvas overflow-hidden break-words p-4 text-[15px] leading-relaxed text-neutral-800 md:p-8"
                 dangerouslySetInnerHTML={{ __html: renderedPreview }}
               />
             </div>

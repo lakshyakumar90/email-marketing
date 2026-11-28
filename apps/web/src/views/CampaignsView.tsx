@@ -1,3 +1,4 @@
+import { useSearchParams } from 'react-router-dom';
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
@@ -93,7 +94,9 @@ export function CampaignsView() {
     enrollRecipientsInCampaign,
   } = useWorkspace();
 
-  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedCampaignId = searchParams.get('campaign');
+  const setSelectedCampaignId = (id: string | null) => setSearchParams(id ? {campaign: id} : {});
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
@@ -348,14 +351,14 @@ export function CampaignsView() {
     return (
       <div className="space-y-6">
         {/* Top Bar */}
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <Button variant="outline" size="icon-sm" onClick={() => setSelectedCampaignId(null)}>
               <ArrowLeft className="h-4 w-4" />
             </Button>
             <div>
               <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="text-2xl font-bold tracking-tight text-foreground">
+                <h1 className="max-w-[48rem] truncate text-xl font-bold tracking-tight text-foreground">
                   {selectedCampaign.name}
                 </h1>
                 <Badge
@@ -383,7 +386,7 @@ export function CampaignsView() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 xl:max-w-[32rem]">
             {selectedCampaign.status !== 'cancelled' && (
               <Button variant="outline" size="sm" onClick={() => setEnrollOpen(true)}>
                 <UserPlus className="h-4 w-4" /> Add Leads / Emails
@@ -507,13 +510,13 @@ export function CampaignsView() {
                       <TableHead>Company</TableHead>
                       <TableHead>Assigned Sender</TableHead>
                       <TableHead>Status</TableHead>
-                      <TableHead>Sent At</TableHead>
+                      <TableHead>Opens</TableHead><TableHead>Clicks</TableHead><TableHead>Filtered events</TableHead><TableHead>Sent At</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {selectedCampaign.recipients.length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">
+                        <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">
                           No recipients queued yet.
                         </TableCell>
                       </TableRow>
@@ -543,14 +546,10 @@ export function CampaignsView() {
                               >
                                 {rec.status}
                               </Badge>
-                              {rec.botFiltered && (
-                                <Badge variant="warning" className="text-[10px]">
-                                  bot filtered
-                                </Badge>
-                              )}
+
                             </div>
                           </TableCell>
-                          <TableCell className="text-xs text-muted-foreground">
+                          <TableCell>{rec.openCount ?? 0}</TableCell><TableCell>{rec.clickCount ?? 0}</TableCell><TableCell>{rec.filteredCount ?? 0}</TableCell><TableCell className="text-xs text-muted-foreground">
                             {rec.sentAt ?? 'Queued'}
                           </TableCell>
                         </TableRow>

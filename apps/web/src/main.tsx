@@ -1,4 +1,5 @@
 import React from 'react';
+import { BrowserRouter } from 'react-router-dom';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { ThemeProvider } from './lib/theme';
@@ -9,7 +10,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ThemeProvider>
       <WorkspaceProvider>
-        <App />
+        <BrowserRouter><App /></BrowserRouter>
       </WorkspaceProvider>
     </ThemeProvider>
   </React.StrictMode>,

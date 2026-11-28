@@ -37,7 +37,7 @@ const SECURITY_SCANNER_UA_PATTERNS = [
 ];
 
 const APPLE_MPP_UA_PATTERN = /mozilla\/5\.0$/i;
-const GOOGLE_IMAGE_PROXY_PATTERN = /googleimageproxy/i;
+
 
 function isAppleProxyIp(ip: string): boolean {
   // Apple owns 17.0.0.0/8 (AS714) used extensively by Apple Mail Privacy Protection proxies
@@ -54,8 +54,8 @@ function isAppleProxyIp(ip: string): boolean {
 export function classifyTrackingEvent(signal: TrackingSignal): ClassificationResult {
   const ua = signal.userAgent?.trim() ?? '';
 
-  // Stage 1: Honeypot trap link hit (or recipient already tripped the honeypot)
-  if (signal.eventType === 'honeypot_click' || signal.honeypotAlreadyTriggered) {
+  // A trap request identifies this event, not every later request from the recipient.
+  if (signal.eventType === 'honeypot_click') {
     return {
       classification: 'security_scanner',
       isBot: true,
@@ -70,18 +70,6 @@ export function classifyTrackingEvent(signal: TrackingSignal): ClassificationRes
       isBot: true,
       reason: 'http_head_preflight_scanner',
     };
-  }
-
-  // Stage 2b: Sub-5-second post-delivery prefetch window
-  if (signal.deliveredAt) {
-    const deltaMs = signal.eventAt.getTime() - signal.deliveredAt.getTime();
-    if (deltaMs >= 0 && deltaMs < 5_000) {
-      return {
-        classification: 'security_scanner',
-        isBot: true,
-        reason: `sub_5s_delivery_burst_${deltaMs}ms`,
-      };
-    }
   }
 
   // Stage 2c: Unnatural multi-link burst (3+ distinct links clicked inside 2 seconds)
@@ -122,13 +110,7 @@ export function classifyTrackingEvent(signal: TrackingSignal): ClassificationRes
         reason: 'apple_mpp_image_prefetch',
       };
     }
-    if (GOOGLE_IMAGE_PROXY_PATTERN.test(ua)) {
-      return {
-        classification: 'mpp_proxy',
-        isBot: true,
-        reason: 'gmail_image_proxy_cache',
-      };
-    }
+
   }
 
   // Stage 4: Passed all bot & proxy gates

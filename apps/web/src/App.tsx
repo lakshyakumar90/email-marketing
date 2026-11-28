@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Ban,
   FileCode2,
@@ -46,7 +47,11 @@ const NAV_ITEMS: Array<{
 ];
 
 export function App() {
-  const [active, setActive] = useState<NavKey>('dashboard');
+  const location = useLocation();
+  const navigate = useNavigate();
+  const segment = location.pathname.split('/')[1] || 'dashboard';
+  const active: NavKey = NAV_ITEMS.some(item => item.key === segment) ? segment as NavKey : 'dashboard';
+  const setActive = (key: NavKey) => navigate(key === 'dashboard' ? '/' : `/${key}`);
   const { theme, toggleTheme } = useTheme();
   const { replies, campaigns } = useWorkspace();
 

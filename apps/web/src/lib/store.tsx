@@ -64,6 +64,7 @@ export interface CampaignRecipientRecord {
   senderEmail: string;
   status: 'sent' | 'opened' | 'clicked' | 'replied' | 'bounced' | 'queued' | 'unsubscribed';
   sentAt: string | null;
+  openCount?: number; clickCount?: number; filteredCount?: number;
   botFiltered?: boolean;
 }
 
@@ -260,6 +261,7 @@ function mapCampaign(r: Record<string, unknown>): CampaignRecord {
       sub5sBursts: 0,
     },
     recipients: Array.isArray(r.recipients) ? r.recipients.map((item: Record<string, unknown>) => ({
+      openCount: Number(item.openCount ?? 0), clickCount: Number(item.clickCount ?? 0), filteredCount: Number(item.filteredCount ?? 0),
       id: String(item.id), leadEmail: String(item.email ?? ''), leadName: String(item.firstName ?? ''), company: String(item.company ?? ''), senderEmail: String(item.senderEmail ?? ''), status: String(item.status) as CampaignRecipientRecord['status'], sentAt: item.sentAt ? String(item.sentAt) : null,
     })) : [],
   };
