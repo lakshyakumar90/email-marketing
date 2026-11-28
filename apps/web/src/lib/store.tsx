@@ -12,6 +12,7 @@ export interface LeadRecord {
   status: 'active' | 'unsubscribed' | 'bounced';
   lists: string[]; // empty array => Unassigned / Global
   lastTemplate?: string;
+  customFields: Record<string, string>;
   createdAt: string;
 }
 
@@ -103,6 +104,8 @@ export interface ReplyMessage {
   sender: string;
   body: string;
   sentAt: string;
+  deliveryStatus?: 'sent' | 'scheduled_priority';
+  scheduledFor?: string;
 }
 
 export interface ReplyThreadRecord {
@@ -114,6 +117,7 @@ export interface ReplyThreadRecord {
   campaignName: string;
   templateId: string;
   templateName: string;
+  senderId: string;
   senderEmail: string;
   subject: string;
   snippet: string;
@@ -130,15 +134,28 @@ export interface SuppressionRecord {
   createdAt: string;
 }
 
-export const DEFAULT_UNSUBSCRIBE_FOOTER = `<div data-mailforge-unsubscribe="true" style="margin-top:32px;padding-top:20px;border-top:1px solid #e2e8f0;text-align:center;font-family:'DM Sans',-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.5;color:#64748b;">
+export function getSenderEffectiveCap(
+  sender: SenderRecord,
+  warmupPlans: WarmupPlanRecord[],
+): number {
+  if (!sender.warmupEnabled || !sender.warmupPlanId) return sender.dailyLimit;
+  const plan = warmupPlans.find((p) => p.id === sender.warmupPlanId);
+  if (!plan) return sender.dailyLimit;
+  const dayCap = plan.daySchedule[sender.warmupDay] ?? plan.maxDailyLimit;
+  return Math.min(sender.dailyLimit, dayCap);
+}
+
+export const DEFAULT_UNSUBSCRIBE_FOOTER = `<div data-mailforge-unsubscribe="true" style="margin-top:32px;padding-top:20px;border-top:1px solid #e5e5e5;text-align:center;font-family:'DM Sans',-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.5;color:#737373;">
   <p style="margin:0 0 10px 0;">Don't want to receive these emails anymore? You can opt out in one click.</p>
-  <a href="{{unsubscribe_url}}" style="display:inline-block;padding:6px 14px;border:1px solid #cbd5e1;border-radius:6px;color:#475569;text-decoration:none;font-weight:500;font-size:12px;">Unsubscribe</a>
+  <a href="{{unsubscribe_url}}" style="display:inline-block;padding:6px 14px;border:1px solid #d4d4d4;border-radius:6px;color:#404040;text-decoration:none;font-weight:500;font-size:12px;">Unsubscribe</a>
 </div>`;
 
 const INITIAL_LISTS: ListRecord[] = [
   { id: 'list-saas', name: 'US SaaS Founders', description: 'Series A/B software founders in North America' },
   { id: 'list-agencies', name: 'Digital Agencies', description: 'Performance marketing & web studios' },
 ];
+
+const INITIAL_CUSTOM_COLUMNS: string[] = ['Industry', 'City'];
 
 const INITIAL_LEADS: LeadRecord[] = [
   {
@@ -152,6 +169,7 @@ const INITIAL_LEADS: LeadRecord[] = [
     status: 'active',
     lists: ['US SaaS Founders'],
     lastTemplate: 'SaaS Conversion Audit',
+    customFields: { Industry: 'Home Services', City: 'Austin, TX' },
     createdAt: '2026-11-20',
   },
   {
@@ -165,6 +183,7 @@ const INITIAL_LEADS: LeadRecord[] = [
     status: 'active',
     lists: ['US SaaS Founders'],
     lastTemplate: 'SaaS Conversion Audit',
+    customFields: { Industry: 'B2B SaaS', City: 'San Francisco, CA' },
     createdAt: '2026-11-21',
   },
   {
@@ -178,6 +197,7 @@ const INITIAL_LEADS: LeadRecord[] = [
     status: 'active',
     lists: ['Digital Agencies'],
     lastTemplate: 'Agency Partnership Intro',
+    customFields: { Industry: 'Marketing Agency', City: 'Chicago, IL' },
     createdAt: '2026-11-22',
   },
   {
@@ -189,8 +209,9 @@ const INITIAL_LEADS: LeadRecord[] = [
     website: 'https://kestrelops.com',
     phone: '+1 (206) 555-0115',
     status: 'active',
-    lists: [], // Unassigned / Global
+    lists: [],
     lastTemplate: 'SaaS Conversion Audit',
+    customFields: { Industry: 'DevOps', City: 'Seattle, WA' },
     createdAt: '2026-11-25',
   },
   {
@@ -202,7 +223,8 @@ const INITIAL_LEADS: LeadRecord[] = [
     website: 'https://vervehealth.io',
     phone: '+1 (646) 555-0133',
     status: 'active',
-    lists: [], // Unassigned / Global
+    lists: [],
+    customFields: { Industry: 'HealthTech', City: 'New York, NY' },
     createdAt: '2026-11-26',
   },
 ];
@@ -242,7 +264,7 @@ const INITIAL_SENDERS: SenderRecord[] = [
     fromEmail: 'lakshya@outreach-mailforge.io',
     replyToEmail: 'lakshya@outreach-mailforge.io',
     dailyLimit: 50,
-    sentToday: 24,
+    sentToday: 25, // Reached Day 7 cap (25/25) to demonstrate Priority #1 next-day reply scheduling!
     warmupEnabled: true,
     warmupDay: 7,
     warmupPlanId: 'wp-safe',
@@ -281,7 +303,7 @@ const INITIAL_TEMPLATES: TemplateRecord[] = [
   <li>Cutting checkout/form friction from 6 fields down to 2</li>
 </ul>
 <p>Would you like me to send over the 2-minute teardown video for <strong>{{business_name}}</strong>?</p>
-<p><a href="https://mailforge.io/audit/{{business_slug}}" style="display:inline-block;padding:10px 20px;background-color:#2563eb;color:#ffffff;border-radius:6px;text-decoration:none;font-weight:600;">View 2-Minute Audit</a></p>
+<p><a href="https://mailforge.io/audit/{{business_slug}}" data-mailforge-cta="true" style="display:inline-block;padding:10px 20px;background-color:#171717;color:#ffffff;border-radius:6px;text-decoration:none;font-weight:600;">View 2-Minute Audit</a></p>
 <p>Best,<br/>Lakshya</p>
 ${DEFAULT_UNSUBSCRIBE_FOOTER}`,
     updatedAt: '2026-11-28',
@@ -294,7 +316,7 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`,
 <p>Hey {{first_name | default: "there"}},</p>
 <p>Many agencies running outbound for clients see 60%+ open rates that are actually Apple MPP and security link scanners.</p>
 <p>We built MailForge to separate verified human engagement from automated scanners across unlimited sender inboxes.</p>
-<p><a href="https://mailforge.io/agencies/{{business_slug}}" style="display:inline-block;padding:10px 20px;background-color:#2563eb;color:#ffffff;border-radius:6px;text-decoration:none;font-weight:600;">Explore Agency Partner Kit</a></p>
+<p><a href="https://mailforge.io/agencies/{{business_slug}}" data-mailforge-cta="true" style="display:inline-block;padding:10px 20px;background-color:#171717;color:#ffffff;border-radius:6px;text-decoration:none;font-weight:600;">Explore Agency Partner Kit</a></p>
 <p>Cheers,<br/>Lakshya</p>
 ${DEFAULT_UNSUBSCRIBE_FOOTER}`,
     updatedAt: '2026-11-27',
@@ -313,7 +335,7 @@ const INITIAL_CAMPAIGNS: CampaignRecord[] = [
     trackOpens: true,
     trackClicks: true,
     enableHoneypot: true,
-    minDelaySeconds: 45,
+    minDelaySeconds: 60,
     createdAt: '2026-11-24',
     startedAt: '2026-11-24 09:00 UTC',
     sentCount: 142,
@@ -372,7 +394,7 @@ const INITIAL_CAMPAIGNS: CampaignRecord[] = [
     trackOpens: true,
     trackClicks: true,
     enableHoneypot: true,
-    minDelaySeconds: 60,
+    minDelaySeconds: 120,
     createdAt: '2026-11-26',
     startedAt: '2026-11-26 11:30 UTC',
     sentCount: 64,
@@ -413,6 +435,7 @@ const INITIAL_REPLIES: ReplyThreadRecord[] = [
     campaignName: 'Q4 SaaS Conversion Outreach',
     templateId: 'tpl-1',
     templateName: 'SaaS Conversion Audit',
+    senderId: 'snd-1',
     senderEmail: 'lakshya@outreach-mailforge.io',
     subject: 'Re: Quick idea for Acme Plumbing Co',
     snippet: 'Yes, please send over the 2-minute teardown video! Would love to review it with our team.',
@@ -426,6 +449,7 @@ const INITIAL_REPLIES: ReplyThreadRecord[] = [
         sender: 'lakshya@outreach-mailforge.io',
         body: 'Hi Sarah, I was reviewing acmeplumbing.com and spotted three quick conversion improvements. Would you like me to send over the 2-minute teardown video?',
         sentAt: '2026-11-27 14:12',
+        deliveryStatus: 'sent',
       },
       {
         id: 'm-2',
@@ -445,6 +469,7 @@ const INITIAL_REPLIES: ReplyThreadRecord[] = [
     campaignName: 'Digital Agencies Partner Drive',
     templateId: 'tpl-2',
     templateName: 'Agency Partnership Intro',
+    senderId: 'snd-2',
     senderEmail: 'growth@mailforge-campaigns.com',
     subject: 'Re: White-label deliverability for NorthStar Studio',
     snippet: 'We run outbound for 12 client domains right now. Can you share pricing for multi-workspace?',
@@ -458,6 +483,7 @@ const INITIAL_REPLIES: ReplyThreadRecord[] = [
         sender: 'growth@mailforge-campaigns.com',
         body: 'Hey Elena, we built MailForge to separate verified human engagement from automated scanners across unlimited sender inboxes.',
         sentAt: '2026-11-27 16:05',
+        deliveryStatus: 'sent',
       },
       {
         id: 'm-4',
@@ -477,6 +503,7 @@ const INITIAL_REPLIES: ReplyThreadRecord[] = [
     campaignName: 'Q4 SaaS Conversion Outreach',
     templateId: 'tpl-1',
     templateName: 'SaaS Conversion Audit',
+    senderId: 'snd-2',
     senderEmail: 'growth@mailforge-campaigns.com',
     subject: 'Automatic reply: Quick idea for BrightFlow Analytics',
     snippet: 'I am out of the office attending SaaStr until Dec 3 with limited access to email.',
@@ -505,6 +532,8 @@ interface WorkspaceContextValue {
   apiConnected: boolean;
   leads: LeadRecord[];
   setLeads: React.Dispatch<React.SetStateAction<LeadRecord[]>>;
+  customLeadColumns: string[];
+  setCustomLeadColumns: React.Dispatch<React.SetStateAction<string[]>>;
   lists: ListRecord[];
   setLists: React.Dispatch<React.SetStateAction<ListRecord[]>>;
   warmupPlans: WarmupPlanRecord[];
@@ -520,6 +549,8 @@ interface WorkspaceContextValue {
   suppressions: SuppressionRecord[];
   setSuppressions: React.Dispatch<React.SetStateAction<SuppressionRecord[]>>;
   updateCampaignStatus: (id: string, status: CampaignRecord['status']) => void;
+  updateCampaignDelay: (id: string, minDelaySeconds: number) => void;
+  enrollRecipientsInCampaign: (id: string, newRecipients: CampaignRecipientRecord[]) => void;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -527,6 +558,7 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [apiConnected, setApiConnected] = useState(false);
   const [leads, setLeads] = useState<LeadRecord[]>(INITIAL_LEADS);
+  const [customLeadColumns, setCustomLeadColumns] = useState<string[]>(INITIAL_CUSTOM_COLUMNS);
   const [lists, setLists] = useState<ListRecord[]>(INITIAL_LISTS);
   const [warmupPlans, setWarmupPlans] = useState<WarmupPlanRecord[]>(INITIAL_WARMUP_PLANS);
   const [senders, setSenders] = useState<SenderRecord[]>(INITIAL_SENDERS);
@@ -535,7 +567,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [replies, setReplies] = useState<ReplyThreadRecord[]>(INITIAL_REPLIES);
   const [suppressions, setSuppressions] = useState<SuppressionRecord[]>(INITIAL_SUPPRESSION);
 
-  // Attempt live API sync on mount when NestJS API is reachable
   useEffect(() => {
     let cancelled = false;
     apiFetch<{ totalSent: number }>('/analytics/overview')
@@ -554,10 +585,48 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setCampaigns((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
     if (apiConnected) {
       const action =
-        status === 'paused' ? 'pause' : status === 'running' ? 'resume' : status === 'cancelled' ? 'cancel' : null;
+        status === 'paused'
+          ? 'pause'
+          : status === 'running'
+            ? 'resume'
+            : status === 'cancelled'
+              ? 'cancel'
+              : null;
       if (action) {
         apiFetch(`/campaigns/${id}/${action}`, { method: 'POST' }).catch(() => {});
       }
+    }
+  };
+
+  const updateCampaignDelay = (id: string, minDelaySeconds: number) => {
+    const safeDelay = Math.max(5, Math.round(minDelaySeconds));
+    setCampaigns((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, minDelaySeconds: safeDelay } : c)),
+    );
+    if (apiConnected) {
+      apiFetch(`/campaigns/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ minDelaySeconds: safeDelay }),
+      }).catch(() => {});
+    }
+  };
+
+  const enrollRecipientsInCampaign = (id: string, newRecipients: CampaignRecipientRecord[]) => {
+    setCampaigns((prev) =>
+      prev.map((c) => {
+        if (c.id !== id) return c;
+        const existingEmails = new Set(c.recipients.map((r) => r.leadEmail.toLowerCase()));
+        const uniqueNew = newRecipients.filter(
+          (r) => !existingEmails.has(r.leadEmail.toLowerCase()),
+        );
+        return { ...c, recipients: [...uniqueNew, ...c.recipients] };
+      }),
+    );
+    if (apiConnected && newRecipients.length > 0) {
+      apiFetch(`/campaigns/${id}/recipients`, {
+        method: 'POST',
+        body: JSON.stringify({ emails: newRecipients.map((r) => r.leadEmail) }),
+      }).catch(() => {});
     }
   };
 
@@ -567,6 +636,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         apiConnected,
         leads,
         setLeads,
+        customLeadColumns,
+        setCustomLeadColumns,
         lists,
         setLists,
         warmupPlans,
@@ -582,6 +653,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         suppressions,
         setSuppressions,
         updateCampaignStatus,
+        updateCampaignDelay,
+        enrollRecipientsInCampaign,
       }}
     >
       {children}

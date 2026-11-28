@@ -1,8 +1,11 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Columns3,
   Download,
   FolderPlus,
   Globe,
+  Pencil,
+  Plus,
   Search,
   Trash2,
   Upload,
@@ -38,30 +41,44 @@ import {
 import { useWorkspace, type LeadRecord } from '../lib/store';
 
 export function LeadsListsView() {
-  const { leads, setLeads, lists, setLists, templates } = useWorkspace();
+  const {
+    leads,
+    setLeads,
+    customLeadColumns,
+    setCustomLeadColumns,
+    lists,
+    setLists,
+    templates,
+  } = useWorkspace();
 
   const [search, setSearch] = useState('');
-  const [listFilter, setListFilter] = useState<string>('all'); // 'all' | 'unassigned' | list.name
+  const [listFilter, setListFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [templateFilter, setTemplateFilter] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  // Add Lead Dialog
+  // Add / Edit Lead Dialog
   const [leadModalOpen, setLeadModalOpen] = useState(false);
+  const [editingLeadId, setEditingLeadId] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [company, setCompany] = useState('');
   const [website, setWebsite] = useState('');
   const [phone, setPhone] = useState('');
-  const [targetListMode, setTargetListMode] = useState<string>('unassigned'); // 'unassigned' or list.name
+  const [targetListMode, setTargetListMode] = useState<string>('unassigned');
+  const [customValues, setCustomValues] = useState<Record<string, string>>({});
+
+  // Custom Columns Manager Dialog
+  const [columnsModalOpen, setColumnsModalOpen] = useState(false);
+  const [newColumnName, setNewColumnName] = useState('');
 
   // Add List Dialog
   const [listModalOpen, setListModalOpen] = useState(false);
   const [newListName, setNewListName] = useState('');
   const [newListDesc, setNewListDesc] = useState('');
 
-  // Assign Selected to List Dialog
+  // Bulk Assign
   const [assignListTarget, setAssignListTarget] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -86,6 +103,7 @@ export function LeadsListsView() {
         lead.phone,
         lead.status,
         lead.lastTemplate ?? '',
+        ...Object.values(lead.customFields ?? {}),
         lead.lists.length === 0 ? 'unassigned global' : lead.lists.join(' '),
       ]
         .join(' ')
@@ -108,41 +126,8 @@ export function LeadsListsView() {
     setTemplateFilter('all');
   };
 
-  const toggleAllVisible = (checked: boolean) => {
-    if (checked) {
-      setSelectedIds(new Set(filteredLeads.map((l) => l.id)));
-    } else {
-      setSelectedIds(new Set());
-    }
-  };
-
-  const toggleOne = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const handleAddLead = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = email.trim().toLowerCase();
-    if (!cleaned || !cleaned.includes('@')) return;
-
-    const record: LeadRecord = {
-      id: `lead-${Date.now()}`,
-      email: cleaned,
-      firstName: firstName.trim(),
-      lastName: lastName.trim(),
-      company: company.trim(),
-      website: website.trim(),
-      phone: phone.trim(),
-      status: 'active',
-      lists: targetListMode === 'unassigned' ? [] : [targetListMode],
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setLeads((prev) => [record, ...prev]);
+  const openAddLead = () => {
+    setEditingLeadId(null);
     setEmail('');
     setFirstName('');
     setLastName('');
@@ -150,7 +135,84 @@ export function LeadsListsView() {
     setWebsite('');
     setPhone('');
     setTargetListMode('unassigned');
+    setCustomValues({});
+    setLeadModalOpen(true);
+  };
+
+  const openEditLead = (lead: LeadRecord) => {
+    setEditingLeadId(lead.id);
+    setEmail(lead.email);
+    setFirstName(lead.firstName);
+    setLastName(lead.lastName);
+    setCompany(lead.company);
+    setWebsite(lead.website);
+    setPhone(lead.phone);
+    setTargetListMode(lead.lists[0] ?? 'unassigned');
+    setCustomValues({ ...(lead.customFields ?? {}) });
+    setLeadModalOpen(true);
+  };
+
+  const handleSaveLead = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = email.trim().toLowerCase();
+    if (!cleaned || !cleaned.includes('@')) return;
+
+    const cleanedCustom: Record<string, string> = {};
+    for (const col of customLeadColumns) {
+      if (customValues[col]?.trim()) {
+        cleanedCustom[col] = customValues[col].trim();
+      }
+    }
+
+    if (editingLeadId) {
+      setLeads((prev) =>
+        prev.map((l) =>
+          l.id === editingLeadId
+            ? {
+                ...l,
+                email: cleaned,
+                firstName: firstName.trim(),
+                lastName: lastName.trim(),
+                company: company.trim(),
+                website: website.trim(),
+                phone: phone.trim(),
+                lists: targetListMode === 'unassigned' ? [] : [targetListMode],
+                customFields: cleanedCustom,
+              }
+            : l,
+        ),
+      );
+    } else {
+      const record: LeadRecord = {
+        id: `lead-${Date.now()}`,
+        email: cleaned,
+        firstName: firstName.trim(),
+        lastName: lastName.trim(),
+        company: company.trim(),
+        website: website.trim(),
+        phone: phone.trim(),
+        status: 'active',
+        lists: targetListMode === 'unassigned' ? [] : [targetListMode],
+        customFields: cleanedCustom,
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
+      setLeads((prev) => [record, ...prev]);
+    }
     setLeadModalOpen(false);
+  };
+
+  const handleAddColumn = (e: React.FormEvent) => {
+    e.preventDefault();
+    const col = newColumnName.trim();
+    if (!col) return;
+    if (!customLeadColumns.some((c) => c.toLowerCase() === col.toLowerCase())) {
+      setCustomLeadColumns((prev) => [...prev, col]);
+    }
+    setNewColumnName('');
+  };
+
+  const handleRemoveColumn = (col: string) => {
+    setCustomLeadColumns((prev) => prev.filter((c) => c !== col));
   };
 
   const handleCreateList = (e: React.FormEvent) => {
@@ -166,14 +228,25 @@ export function LeadsListsView() {
     setListModalOpen(false);
   };
 
+  const toggleAllVisible = (checked: boolean) => {
+    setSelectedIds(checked ? new Set(filteredLeads.map((l) => l.id)) : new Set());
+  };
+
+  const toggleOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const handleBulkAssign = (target: string) => {
     if (!target || selectedIds.size === 0) return;
     setLeads((prev) =>
       prev.map((lead) => {
         if (!selectedIds.has(lead.id)) return lead;
-        if (target === '__unassigned__') {
-          return { ...lead, lists: [] };
-        }
+        if (target === '__unassigned__') return { ...lead, lists: [] };
         return lead.lists.includes(target)
           ? lead
           : { ...lead, lists: [...lead.lists, target] };
@@ -200,19 +273,42 @@ export function LeadsListsView() {
         .map((l) => l.trim())
         .filter(Boolean);
       if (lines.length < 2) return;
-      const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+      const rawHeaders = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
+      const headers = rawHeaders.map((h) => h.toLowerCase());
       const emailIdx = headers.findIndex((h) => h.includes('email'));
       if (emailIdx === -1) return;
       const fnIdx = headers.findIndex((h) => h.includes('first'));
       const lnIdx = headers.findIndex((h) => h.includes('last'));
       const coIdx = headers.findIndex((h) => h.includes('company') || h.includes('business'));
       const webIdx = headers.findIndex((h) => h.includes('website') || h.includes('domain'));
+      const phoneIdx = headers.findIndex((h) => h.includes('phone'));
+
+      const standardIndices = new Set([emailIdx, fnIdx, lnIdx, coIdx, webIdx, phoneIdx]);
+      const extraCols = rawHeaders
+        .map((name, idx) => ({ name, idx }))
+        .filter((item) => !standardIndices.has(item.idx) && item.name.length > 0);
+
+      if (extraCols.length > 0) {
+        setCustomLeadColumns((prev) => {
+          const next = [...prev];
+          for (const ec of extraCols) {
+            if (!next.some((c) => c.toLowerCase() === ec.name.toLowerCase())) {
+              next.push(ec.name);
+            }
+          }
+          return next;
+        });
+      }
 
       const imported: LeadRecord[] = [];
       for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
         const addr = (cols[emailIdx] ?? '').toLowerCase();
         if (!addr.includes('@')) continue;
+        const customFields: Record<string, string> = {};
+        for (const ec of extraCols) {
+          if (cols[ec.idx]) customFields[ec.name] = cols[ec.idx];
+        }
         imported.push({
           id: `lead-csv-${Date.now()}-${i}`,
           email: addr,
@@ -220,9 +316,10 @@ export function LeadsListsView() {
           lastName: lnIdx >= 0 ? cols[lnIdx] ?? '' : '',
           company: coIdx >= 0 ? cols[coIdx] ?? '' : '',
           website: webIdx >= 0 ? cols[webIdx] ?? '' : '',
-          phone: '',
+          phone: phoneIdx >= 0 ? cols[phoneIdx] ?? '' : '',
           status: 'active',
           lists: listFilter !== 'all' && listFilter !== 'unassigned' ? [listFilter] : [],
+          customFields,
           createdAt: new Date().toISOString().slice(0, 10),
         });
       }
@@ -235,8 +332,18 @@ export function LeadsListsView() {
   };
 
   const handleExportCsv = () => {
+    const headerRow = [
+      'email',
+      'first_name',
+      'last_name',
+      'company',
+      'website',
+      'status',
+      'lists',
+      ...customLeadColumns,
+    ].join(',');
     const rows = [
-      ['email', 'first_name', 'last_name', 'company', 'website', 'status', 'lists'].join(','),
+      headerRow,
       ...filteredLeads.map((l) =>
         [
           l.email,
@@ -246,6 +353,7 @@ export function LeadsListsView() {
           l.website,
           l.status,
           `"${l.lists.length ? l.lists.join('; ') : 'Unassigned / Global'}"`,
+          ...customLeadColumns.map((col) => `"${(l.customFields?.[col] ?? '').replace(/"/g, '""')}"`),
         ].join(','),
       ),
     ];
@@ -260,12 +368,13 @@ export function LeadsListsView() {
 
   return (
     <div className="space-y-6">
-      {/* Clean Header */}
+      {/* Header */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground">Leads &amp; Lists</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {leads.length} total leads · {unassignedCount} unassigned (global) · {lists.length} lists
+            {leads.length} total leads · {unassignedCount} unassigned (global) · {lists.length} lists ·{' '}
+            {customLeadColumns.length} custom columns
           </p>
         </div>
 
@@ -277,6 +386,9 @@ export function LeadsListsView() {
             className="hidden"
             onChange={handleCsvUpload}
           />
+          <Button variant="outline" size="sm" onClick={() => setColumnsModalOpen(true)}>
+            <Columns3 className="h-4 w-4" /> Custom Columns
+          </Button>
           <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()}>
             <Upload className="h-4 w-4" /> Import CSV
           </Button>
@@ -286,13 +398,13 @@ export function LeadsListsView() {
           <Button variant="outline" size="sm" onClick={() => setListModalOpen(true)}>
             <FolderPlus className="h-4 w-4" /> New List
           </Button>
-          <Button size="sm" onClick={() => setLeadModalOpen(true)}>
+          <Button size="sm" onClick={openAddLead}>
             <UserPlus className="h-4 w-4" /> Add Lead
           </Button>
         </div>
       </div>
 
-      {/* Unified Filter & Search Toolbar (Dropdowns, zero clutter) */}
+      {/* Filter Toolbar */}
       <Card>
         <CardContent className="p-4">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
@@ -301,7 +413,7 @@ export function LeadsListsView() {
               <Input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search by name, email, company, list, or template..."
+                placeholder="Search by name, email, company, custom fields, list, or template..."
                 className="pl-9"
               />
             </div>
@@ -364,7 +476,6 @@ export function LeadsListsView() {
             </div>
           </div>
 
-          {/* Bulk Action Bar when rows are selected */}
           {selectedIds.size > 0 && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
               <span className="text-sm font-medium">
@@ -395,7 +506,7 @@ export function LeadsListsView() {
         </CardContent>
       </Card>
 
-      {/* Leads Table */}
+      {/* Horizontally Scrollable Leads Table with Dynamic Custom Columns */}
       <Card>
         <CardContent className="p-0">
           <Table>
@@ -412,21 +523,32 @@ export function LeadsListsView() {
                 </TableHead>
                 <TableHead>Lead</TableHead>
                 <TableHead>Company</TableHead>
+                <TableHead>Website</TableHead>
                 <TableHead>List Assignment</TableHead>
                 <TableHead>Last Template</TableHead>
+                {customLeadColumns.map((col) => (
+                  <TableHead key={col}>{col}</TableHead>
+                ))}
                 <TableHead>Status</TableHead>
+                <TableHead className="text-right">Edit</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {filteredLeads.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-12 text-center text-muted-foreground">
+                  <TableCell
+                    colSpan={8 + customLeadColumns.length}
+                    className="py-12 text-center text-muted-foreground"
+                  >
                     No leads match your current search and filters.
                   </TableCell>
                 </TableRow>
               ) : (
                 filteredLeads.map((lead) => (
-                  <TableRow key={lead.id} data-state={selectedIds.has(lead.id) ? 'selected' : undefined}>
+                  <TableRow
+                    key={lead.id}
+                    data-state={selectedIds.has(lead.id) ? 'selected' : undefined}
+                  >
                     <TableCell>
                       <Checkbox
                         checked={selectedIds.has(lead.id)}
@@ -440,11 +562,9 @@ export function LeadsListsView() {
                       </div>
                       <div className="text-xs text-muted-foreground">{lead.email}</div>
                     </TableCell>
-                    <TableCell>
-                      <div className="text-sm text-foreground">{lead.company || '—'}</div>
-                      {lead.website && (
-                        <div className="text-xs text-muted-foreground">{lead.website}</div>
-                      )}
+                    <TableCell>{lead.company || '—'}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {lead.website || '—'}
                     </TableCell>
                     <TableCell>
                       {lead.lists.length === 0 ? (
@@ -452,7 +572,7 @@ export function LeadsListsView() {
                           <Globe className="h-3 w-3" /> Unassigned (Global)
                         </Badge>
                       ) : (
-                        <div className="flex flex-wrap gap-1">
+                        <div className="flex items-center gap-1">
                           {lead.lists.map((lst) => (
                             <Badge key={lst} variant="secondary">
                               {lst}
@@ -461,9 +581,14 @@ export function LeadsListsView() {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
+                    <TableCell className="text-muted-foreground">
                       {lead.lastTemplate ?? '—'}
                     </TableCell>
+                    {customLeadColumns.map((col) => (
+                      <TableCell key={col} className="text-muted-foreground">
+                        {lead.customFields?.[col] || '—'}
+                      </TableCell>
+                    ))}
                     <TableCell>
                       <Badge
                         variant={
@@ -477,6 +602,16 @@ export function LeadsListsView() {
                         {lead.status}
                       </Badge>
                     </TableCell>
+                    <TableCell className="text-right">
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        onClick={() => openEditLead(lead)}
+                        aria-label={`Edit ${lead.email}`}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                    </TableCell>
                   </TableRow>
                 ))
               )}
@@ -485,16 +620,16 @@ export function LeadsListsView() {
         </CardContent>
       </Card>
 
-      {/* Add Lead Dialog */}
+      {/* Add / Edit Lead Dialog (including dynamic Custom Fields) */}
       <Dialog open={leadModalOpen} onOpenChange={setLeadModalOpen}>
-        <DialogContent>
+        <DialogContent className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>Add New Lead</DialogTitle>
+            <DialogTitle>{editingLeadId ? 'Edit Lead' : 'Add New Lead'}</DialogTitle>
             <DialogDescription>
-              Add a lead to a specific list or keep it unassigned in the global pool.
+              Assign to a list or leave unassigned in the global pool. Custom columns appear below automatically.
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleAddLead} className="space-y-4">
+          <form onSubmit={handleSaveLead} className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="lead-email">Email Address *</Label>
               <Input
@@ -564,13 +699,96 @@ export function LeadsListsView() {
                 </SelectContent>
               </Select>
             </div>
+
+            {customLeadColumns.length > 0 && (
+              <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3.5">
+                <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Custom Fields
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {customLeadColumns.map((col) => (
+                    <div key={col} className="space-y-1.5">
+                      <Label htmlFor={`cf-${col}`} className="text-xs">
+                        {col}
+                      </Label>
+                      <Input
+                        id={`cf-${col}`}
+                        value={customValues[col] ?? ''}
+                        onChange={(e) =>
+                          setCustomValues((prev) => ({ ...prev, [col]: e.target.value }))
+                        }
+                        placeholder={`Enter ${col}...`}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setLeadModalOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit">Save Lead</Button>
+              <Button type="submit">{editingLeadId ? 'Save Changes' : 'Save Lead'}</Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Manage Custom Columns Dialog */}
+      <Dialog open={columnsModalOpen} onOpenChange={setColumnsModalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Manage Custom Columns</DialogTitle>
+            <DialogDescription>
+              Add any custom field column to the Leads table (also usable as{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">
+                {'{{custom.field}}'}
+              </code>{' '}
+              merge tags and exported in CSV).
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleAddColumn} className="flex items-center gap-2">
+            <Input
+              value={newColumnName}
+              onChange={(e) => setNewColumnName(e.target.value)}
+              placeholder="e.g. LinkedIn, Team Size, Niche..."
+              className="flex-1"
+            />
+            <Button type="submit" size="sm">
+              <Plus className="h-4 w-4" /> Add
+            </Button>
+          </form>
+
+          <div className="space-y-2">
+            {customLeadColumns.length === 0 ? (
+              <p className="py-4 text-center text-sm text-muted-foreground">
+                No custom columns yet.
+              </p>
+            ) : (
+              customLeadColumns.map((col) => (
+                <div
+                  key={col}
+                  className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm"
+                >
+                  <span className="font-medium">{col}</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => handleRemoveColumn(col)}
+                    aria-label={`Remove column ${col}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
+                  </Button>
+                </div>
+              ))
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button onClick={() => setColumnsModalOpen(false)}>Done</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

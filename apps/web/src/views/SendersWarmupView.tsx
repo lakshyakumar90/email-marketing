@@ -32,6 +32,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Separator,
   Switch,
   Tabs,
   TabsContent,
@@ -39,7 +40,12 @@ import {
   TabsTrigger,
 } from '../components/ui';
 import { apiFetch, type SenderVerification } from '../lib/api';
-import { useWorkspace, type SenderRecord, type WarmupPlanRecord } from '../lib/store';
+import {
+  getSenderEffectiveCap,
+  useWorkspace,
+  type SenderRecord,
+  type WarmupPlanRecord,
+} from '../lib/store';
 
 type ConnectionMode = 'gmail_app_password' | 'gmail_oauth' | 'outlook' | 'smtp' | 'ses';
 
@@ -51,10 +57,13 @@ const CONNECTION_LABELS: Record<ConnectionMode, string> = {
   ses: 'Amazon SESv2',
 };
 
+function sanitizeDigits(value: string): string {
+  return value.replace(/[^0-9]/g, '');
+}
+
 export function SendersWarmupView() {
   const { senders, setSenders, warmupPlans, setWarmupPlans, apiConnected } = useWorkspace();
 
-  // Connect Sender Dialog
   const [senderModalOpen, setSenderModalOpen] = useState(false);
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>('gmail_app_password');
   const [fromName, setFromName] = useState('');
@@ -69,7 +78,6 @@ export function SendersWarmupView() {
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [verifyMessage, setVerifyMessage] = useState<Record<string, string>>({});
 
-  // Create Warmup Plan Dialog
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [planName, setPlanName] = useState('');
   const [planDesc, setPlanDesc] = useState('');
@@ -77,7 +85,6 @@ export function SendersWarmupView() {
   const [dailyInc, setDailyInc] = useState('5');
   const [maxCap, setMaxCap] = useState('60');
 
-  // Selected Warmup Plan for day-by-day editor
   const [activePlanId, setActivePlanId] = useState<string>(warmupPlans[0]?.id ?? '');
   const activePlan = warmupPlans.find((p) => p.id === activePlanId) ?? warmupPlans[0];
 
@@ -132,7 +139,7 @@ export function SendersWarmupView() {
         });
         if (res?.id) createdId = res.id;
       } catch {
-        // Fallback to local state when backend isn't reachable
+        // Fallback to local state
       }
     }
 
@@ -184,7 +191,7 @@ export function SendersWarmupView() {
         setVerifyingId(null);
         return;
       } catch {
-        // Fallback below
+        // Fallback
       }
     }
     setTimeout(() => {
@@ -204,11 +211,12 @@ export function SendersWarmupView() {
     setSenders((prev) => prev.filter((s) => s.id !== id));
   };
 
-  const handleUpdatePlanDay = (planId: string, day: number, value: number) => {
-    const safeVal = Math.max(1, Math.min(5000, value || 1));
+  const handleUpdatePlanDay = (planId: string, day: number, raw: string) => {
+    const digits = sanitizeDigits(raw);
+    const parsed = digits === '' ? 0 : Math.min(5000, Number(digits));
     setWarmupPlans((prev) =>
       prev.map((p) =>
-        p.id === planId ? { ...p, daySchedule: { ...p.daySchedule, [day]: safeVal } } : p,
+        p.id === planId ? { ...p, daySchedule: { ...p.daySchedule, [day]: parsed } } : p,
       ),
     );
   };
@@ -251,7 +259,7 @@ export function SendersWarmupView() {
             Senders &amp; Warmup
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Connect multiple Gmail (App Password or OAuth), Outlook, SMTP, or AWS SES accounts with encrypted credentials and custom warmup ramps.
+            Connect multiple Gmail, Outlook, SMTP, or AWS SES accounts with encrypted credentials and custom warmup ramps.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -264,7 +272,7 @@ export function SendersWarmupView() {
         </div>
       </div>
 
-      <Tabs defaultValue="accounts" className="space-y-4">
+      <Tabs defaultValue="accounts" className="space-y-5">
         <TabsList>
           <TabsTrigger value="accounts">
             <Mail className="h-3.5 w-3.5" /> Sending Accounts ({senders.length})
@@ -279,14 +287,9 @@ export function SendersWarmupView() {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {senders.map((sender) => {
               const plan = warmupPlans.find((p) => p.id === sender.warmupPlanId);
-              const effectiveCap =
-                sender.warmupEnabled && plan
-                  ? Math.min(
-                      sender.dailyLimit,
-                      plan.daySchedule[sender.warmupDay] ?? plan.maxDailyLimit,
-                    )
-                  : sender.dailyLimit;
+              const effectiveCap = getSenderEffectiveCap(sender, warmupPlans);
               const usagePct = Math.min(100, Math.round((sender.sentToday / effectiveCap) * 100));
+              const quotaFull = sender.sentToday >= effectiveCap;
 
               return (
                 <Card key={sender.id}>
@@ -298,6 +301,7 @@ export function SendersWarmupView() {
                           <Badge variant="secondary" className="uppercase text-[10px]">
                             {sender.provider}
                           </Badge>
+                          {quotaFull && <Badge variant="warning">Daily Cap Reached</Badge>}
                         </div>
                         <CardDescription className="mt-1 truncate">
                           {sender.fromEmail}
@@ -372,9 +376,10 @@ export function SendersWarmupView() {
           </div>
         </TabsContent>
 
-        {/* Warmup Plans Tab */}
-        <TabsContent value="warmup" className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Warmup Plans Tab — Generous Spacing + Clean Numeric Inputs without Arrows */}
+        <TabsContent value="warmup">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            {/* Left Plan List */}
             <div className="space-y-3 lg:col-span-4">
               {warmupPlans.map((plan) => {
                 const isSelected = activePlan?.id === plan.id;
@@ -385,24 +390,34 @@ export function SendersWarmupView() {
                     onClick={() => setActivePlanId(plan.id)}
                     className={`cursor-pointer transition-all ${
                       isSelected
-                        ? 'border-primary ring-1 ring-primary'
-                        : 'hover:border-muted-foreground/40'
+                        ? 'border-foreground bg-accent/40 ring-1 ring-foreground/20'
+                        : 'hover:border-muted-foreground/50'
                     }`}
                   >
-                    <CardHeader className="p-4">
+                    <CardHeader className="space-y-2 p-5">
                       <div className="flex items-center justify-between gap-2">
-                        <CardTitle className="text-sm">{plan.name}</CardTitle>
+                        <CardTitle className="text-sm font-semibold">{plan.name}</CardTitle>
                         <Badge variant={isSelected ? 'default' : 'secondary'}>
                           {assignedCount} sender{assignedCount === 1 ? '' : 's'}
                         </Badge>
                       </div>
-                      <CardDescription className="mt-1 text-xs">{plan.description}</CardDescription>
-                      <div className="mt-3 flex items-center gap-3 text-xs text-muted-foreground">
-                        <span>Start: {plan.startDailyLimit}/d</span>
-                        <span>·</span>
-                        <span>Step: +{plan.dailyIncrement}/d</span>
-                        <span>·</span>
-                        <span>Max: {plan.maxDailyLimit}/d</span>
+                      <CardDescription className="text-xs leading-relaxed">
+                        {plan.description}
+                      </CardDescription>
+                      <Separator className="my-1" />
+                      <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                        <div>
+                          <div className="text-muted-foreground">Start</div>
+                          <div className="font-semibold text-foreground">{plan.startDailyLimit}/d</div>
+                        </div>
+                        <div>
+                          <div className="text-muted-foreground">Step</div>
+                          <div className="font-semibold text-foreground">+{plan.dailyIncrement}/d</div>
+                        </div>
+                        <div>
+                          <div className="text-muted-foreground">Max</div>
+                          <div className="font-semibold text-foreground">{plan.maxDailyLimit}/d</div>
+                        </div>
                       </div>
                     </CardHeader>
                   </Card>
@@ -410,22 +425,29 @@ export function SendersWarmupView() {
               })}
             </div>
 
+            {/* Right Schedule Editor */}
             {activePlan && (
               <Card className="lg:col-span-8">
-                <CardHeader>
-                  <div className="flex items-center justify-between">
+                <CardHeader className="space-y-1.5 p-6 pb-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <CardTitle>{activePlan.name}</CardTitle>
+                      <CardTitle className="text-lg">{activePlan.name}</CardTitle>
                       <CardDescription className="mt-1">
-                        Adjust daily sending caps below. Changes apply immediately to assigned inboxes.
+                        Click any day box to enter a numeric daily send cap (digits only).
                       </CardDescription>
                     </div>
-                    <Badge variant="info">14-Day Ramp</Badge>
+                    <Badge variant="outline">14-Day Ramp Schedule</Badge>
                   </div>
                 </CardHeader>
-                <CardContent className="space-y-6">
-                  <div className="rounded-lg border border-border bg-muted/30 p-4">
-                    <div className="flex h-36 items-end gap-2">
+
+                <CardContent className="space-y-8 p-6 pt-2">
+                  {/* Visual Bar Chart */}
+                  <div className="rounded-xl border border-border bg-muted/30 p-5">
+                    <div className="mb-3 flex items-center justify-between text-xs text-muted-foreground">
+                      <span>Daily Volume Progression</span>
+                      <span>Peak: {maxDayValue} emails/day</span>
+                    </div>
+                    <div className="flex h-40 items-end gap-2.5 pt-2">
                       {Array.from({ length: 14 }, (_, idx) => {
                         const day = idx + 1;
                         const val = activePlan.daySchedule[day] ?? activePlan.maxDailyLimit;
@@ -433,54 +455,65 @@ export function SendersWarmupView() {
                         return (
                           <div
                             key={day}
-                            className="flex flex-1 flex-col items-center gap-1.5"
+                            className="flex flex-1 flex-col items-center gap-2"
                             title={`Day ${day}: ${val} emails/day`}
                           >
-                            <span className="text-[10px] font-medium tabular-nums text-muted-foreground">
+                            <span className="text-[11px] font-medium tabular-nums text-muted-foreground">
                               {val}
                             </span>
                             <div className="flex h-24 w-full items-end">
                               <div
-                                className="w-full rounded-t-md bg-primary/85 transition-all hover:bg-primary"
+                                className="w-full rounded-t-md bg-foreground/85 transition-all hover:bg-foreground"
                                 style={{ height: `${heightPct}%` }}
                               />
                             </div>
-                            <span className="text-[10px] text-muted-foreground">D{day}</span>
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              D{day}
+                            </span>
                           </div>
                         );
                       })}
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-7">
-                    {Array.from({ length: 14 }, (_, idx) => {
-                      const day = idx + 1;
-                      const val = activePlan.daySchedule[day] ?? activePlan.maxDailyLimit;
-                      return (
-                        <div
-                          key={day}
-                          className="rounded-lg border border-border bg-background p-2.5"
-                        >
-                          <Label
-                            htmlFor={`day-${day}`}
-                            className="text-[11px] font-medium text-muted-foreground"
+                  {/* Clean Numeric-Only Day Grid (Zero Spinner Arrows) */}
+                  <div className="space-y-3">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Per-Day Daily Caps
+                    </div>
+                    <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4 md:grid-cols-7">
+                      {Array.from({ length: 14 }, (_, idx) => {
+                        const day = idx + 1;
+                        const val = activePlan.daySchedule[day] ?? activePlan.maxDailyLimit;
+                        return (
+                          <div
+                            key={day}
+                            className="flex flex-col gap-1.5 rounded-lg border border-border bg-background p-3"
                           >
-                            Day {day}
-                          </Label>
-                          <Input
-                            id={`day-${day}`}
-                            type="number"
-                            min={1}
-                            max={5000}
-                            value={val}
-                            onChange={(e) =>
-                              handleUpdatePlanDay(activePlan.id, day, Number(e.target.value))
-                            }
-                            className="mt-1 h-8 px-2 text-center text-sm font-medium tabular-nums"
-                          />
-                        </div>
-                      );
-                    })}
+                            <Label
+                              htmlFor={`day-${day}`}
+                              className="text-center text-xs font-medium text-muted-foreground"
+                            >
+                              Day {day}
+                            </Label>
+                            <Input
+                              id={`day-${day}`}
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              value={val === 0 ? '' : String(val)}
+                              onChange={(e) =>
+                                handleUpdatePlanDay(activePlan.id, day, e.target.value)
+                              }
+                              onBlur={() => {
+                                if (!val || val < 1) handleUpdatePlanDay(activePlan.id, day, '1');
+                              }}
+                              className="h-9 px-2 text-center text-sm font-semibold tabular-nums"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 </CardContent>
               </Card>
@@ -489,12 +522,12 @@ export function SendersWarmupView() {
         </TabsContent>
       </Tabs>
 
-      {/* Connect Sender Account Dialog (Crisp solid shadcn card background) */}
+      {/* Connect Sender Account Dialog */}
       <Dialog open={senderModalOpen} onOpenChange={setSenderModalOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-primary" /> Connect Sending Account
+              <Server className="h-4 w-4" /> Connect Sending Account
             </DialogTitle>
             <DialogDescription>
               Credentials are encrypted at rest using AES-256-GCM before storage.
@@ -523,7 +556,7 @@ export function SendersWarmupView() {
 
             {connectionMode === 'gmail_app_password' && (
               <div className="flex items-start gap-2.5 rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
-                <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-foreground" />
                 <span>
                   Uses <strong className="text-foreground">smtp.gmail.com:587 (STARTTLS)</strong>{' '}
                   with your 16-character Google App Password (spaces are stripped automatically).
@@ -570,11 +603,10 @@ export function SendersWarmupView() {
                 <Label htmlFor="snd-cap">Max Daily Limit</Label>
                 <Input
                   id="snd-cap"
-                  type="number"
-                  min={1}
-                  max={5000}
+                  type="text"
+                  inputMode="numeric"
                   value={dailyLimit}
-                  onChange={(e) => setDailyLimit(e.target.value)}
+                  onChange={(e) => setDailyLimit(sanitizeDigits(e.target.value))}
                 />
               </div>
             </div>
@@ -594,8 +626,10 @@ export function SendersWarmupView() {
                   <Label htmlFor="smtp-port">Port</Label>
                   <Input
                     id="smtp-port"
+                    type="text"
+                    inputMode="numeric"
                     value={smtpPort}
-                    onChange={(e) => setSmtpPort(e.target.value)}
+                    onChange={(e) => setSmtpPort(sanitizeDigits(e.target.value))}
                     placeholder="587"
                   />
                 </div>
@@ -684,30 +718,30 @@ export function SendersWarmupView() {
                 <Label htmlFor="wp-start">Day 1 Limit</Label>
                 <Input
                   id="wp-start"
-                  type="number"
-                  min={1}
+                  type="text"
+                  inputMode="numeric"
                   value={startCap}
-                  onChange={(e) => setStartCap(e.target.value)}
+                  onChange={(e) => setStartCap(sanitizeDigits(e.target.value))}
                 />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="wp-inc">Daily Step (+)</Label>
                 <Input
                   id="wp-inc"
-                  type="number"
-                  min={1}
+                  type="text"
+                  inputMode="numeric"
                   value={dailyInc}
-                  onChange={(e) => setDailyInc(e.target.value)}
+                  onChange={(e) => setDailyInc(sanitizeDigits(e.target.value))}
                 />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="wp-max">Max Cap</Label>
                 <Input
                   id="wp-max"
-                  type="number"
-                  min={1}
+                  type="text"
+                  inputMode="numeric"
                   value={maxCap}
-                  onChange={(e) => setMaxCap(e.target.value)}
+                  onChange={(e) => setMaxCap(sanitizeDigits(e.target.value))}
                 />
               </div>
             </div>

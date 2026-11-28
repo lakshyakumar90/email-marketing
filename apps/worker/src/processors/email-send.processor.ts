@@ -25,11 +25,85 @@ import { Worker, type Job } from 'bullmq';
 import { eq, sql } from 'drizzle-orm';
 import { bullConnection, db, emailSendQueue, redis, WORKER_ENV } from '../config';
 
+interface PriorityReplyJobData {
+  workspaceId: string;
+  replyId: string;
+  senderId: string;
+  toEmail: string;
+  subject: string;
+  bodyHtml: string;
+  inReplyTo?: string;
+}
+
+interface CampaignSendJobData {
+  workspaceId: string;
+  campaignId: string;
+  recipientId: string;
+}
+
 export function createEmailSendWorker() {
   return new Worker(
     QUEUE_NAMES.EMAIL_SEND,
-    async (job: Job<{ workspaceId: string; campaignId: string; recipientId: string }>) => {
-      const { workspaceId, campaignId, recipientId } = job.data;
+    async (job: Job<CampaignSendJobData | PriorityReplyJobData>) => {
+      // Handle Priority #1 next-day scheduled replies FIRST before regular campaign sends
+      if (job.name === 'priority-reply') {
+        const data = job.data as PriorityReplyJobData;
+        const [sender] = await db
+          .select()
+          .from(senderAccounts)
+          .where(eq(senderAccounts.id, data.senderId));
+        if (!sender || !sender.isActive) return;
+
+        let effectiveCap = sender.dailyLimit;
+        if (sender.warmupEnabled && sender.warmupPlanId) {
+          const [plan] = await db
+            .select()
+            .from(warmupPlans)
+            .where(eq(warmupPlans.id, sender.warmupPlanId));
+          if (plan) {
+            effectiveCap = Math.min(effectiveCap, resolveWarmupDailyCap(plan, sender.warmupDay));
+          }
+        }
+
+        const today = new Date().toISOString().slice(0, 10);
+        const quotaKey = `sender:${sender.id}:sent:${today}`;
+        const currentCount = await redis.incr(quotaKey);
+        if (currentCount === 1) await redis.expire(quotaKey, 172_800);
+
+        if (currentCount > effectiveCap) {
+          await redis.decr(quotaKey);
+          const tomorrow = new Date();
+          tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+          tomorrow.setUTCHours(0, 5, 0, 0);
+          await emailSendQueue.add('priority-reply', data, {
+            priority: 1,
+            delay: Math.max(60_000, tomorrow.getTime() - Date.now()),
+          });
+          return;
+        }
+
+        const senderDomain = sender.fromEmail.split('@')[1] ?? 'mailforge.local';
+        const messageIdHeader = `<mf-reply-${randomUUID().slice(0, 12)}@${senderDomain}>`;
+        const rawCreds = JSON.parse(
+          decryptSecret(sender.encryptedCredentials, WORKER_ENV.encryptionKey),
+        ) as Record<string, unknown>;
+        const adapter = createEmailProvider(sender.provider as ProviderType, rawCreds);
+
+        await adapter.send({
+          fromName: sender.fromName,
+          fromEmail: sender.fromEmail,
+          replyTo: sender.replyToEmail ?? sender.fromEmail,
+          toEmail: data.toEmail,
+          subject: data.subject,
+          html: data.bodyHtml,
+          messageIdHeader,
+          inReplyTo: data.inReplyTo,
+          references: data.inReplyTo ? [data.inReplyTo] : undefined,
+        });
+        return;
+      }
+
+      const { workspaceId, campaignId, recipientId } = job.data as CampaignSendJobData;
 
       const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, campaignId));
       if (!campaign || campaign.status !== 'running') return;
@@ -69,6 +143,7 @@ export function createEmailSendWorker() {
       if (currentCount > effectiveCap) {
         await redis.decr(quotaKey);
         await emailSendQueue.add('send-email-deferred', job.data, {
+          priority: 10,
           delay: 6 * 3600 * 1000,
           attempts: 4,
           backoff: { type: 'exponential', delay: 30_000 },

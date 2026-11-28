@@ -12,9 +12,20 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { campaigns, replies, senderAccounts, templates, trackingEvents } from '@mailforge/db';
+import {
+  campaigns,
+  replies,
+  senderAccounts,
+  templates,
+  trackingEvents,
+  warmupPlans,
+} from '@mailforge/db';
 import { createEmailProvider } from '@mailforge/providers';
-import { decryptSecret, type ProviderType } from '@mailforge/shared';
+import {
+  decryptSecret,
+  resolveWarmupDailyCap,
+  type ProviderType,
+} from '@mailforge/shared';
 import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import { InfraService } from '../common/infra.module';
 import { WorkspaceId } from '../common/request.utils';
@@ -74,8 +85,12 @@ export class UniboxAnalyticsService {
   }
 
   /**
-   * Sends a threaded reply directly from the original campaign sender account
-   * preserving RFC 5322 In-Reply-To / References headers.
+   * Sends a threaded reply strictly from the original campaign sender account
+   * (preserving RFC 5322 In-Reply-To / References headers).
+   *
+   * If that sender's daily quota is already exhausted, queues a Priority #1
+   * `priority-reply` BullMQ job for the next day (00:05 UTC) so replies always
+   * dispatch BEFORE regular campaign emails consume the new daily quota.
    */
   async respondToReply(workspaceId: string, replyId: string, bodyHtml: string) {
     if (!bodyHtml?.trim()) throw new BadRequestException('Reply message cannot be empty');
@@ -92,6 +107,70 @@ export class UniboxAnalyticsService {
       .from(senderAccounts)
       .where(eq(senderAccounts.id, reply.senderId));
     if (!sender) throw new NotFoundException('Sender account not found');
+
+    // Resolve sender's effective daily cap (warmup cap or sender dailyLimit)
+    let effectiveCap = sender.dailyLimit;
+    if (sender.warmupEnabled && sender.warmupPlanId) {
+      const [plan] = await this.infra.db
+        .select()
+        .from(warmupPlans)
+        .where(eq(warmupPlans.id, sender.warmupPlanId));
+      if (plan) {
+        effectiveCap = Math.min(effectiveCap, resolveWarmupDailyCap(plan, sender.warmupDay));
+      }
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const quotaKey = `sender:${sender.id}:sent:${today}`;
+    const currentSent = Number((await this.infra.redis.get(quotaKey)) ?? 0);
+
+    // If daily quota reached, schedule for next day with highest BullMQ priority (priority: 1)
+    if (currentSent >= effectiveCap) {
+      const tomorrow = new Date();
+      tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+      tomorrow.setUTCHours(0, 5, 0, 0);
+      const delayMs = Math.max(60_000, tomorrow.getTime() - Date.now());
+
+      const job = await this.infra.queues.emailSend.add(
+        'priority-reply',
+        {
+          workspaceId,
+          replyId,
+          senderId: sender.id,
+          toEmail: reply.fromEmail,
+          subject: reply.subject.toLowerCase().startsWith('re:')
+            ? reply.subject
+            : `Re: ${reply.subject}`,
+          bodyHtml,
+          inReplyTo: reply.inReplyTo ?? undefined,
+        },
+        {
+          priority: 1,
+          delay: delayMs,
+          jobId: `priority-reply:${replyId}:${tomorrow.toISOString().slice(0, 10)}`,
+          attempts: 4,
+          backoff: { type: 'exponential', delay: 30_000 },
+        },
+      );
+
+      await this.infra.db
+        .update(replies)
+        .set({ isRead: true })
+        .where(eq(replies.id, replyId));
+
+      return {
+        ok: true,
+        scheduled: true,
+        priority: 1,
+        scheduledFor: tomorrow.toISOString(),
+        senderEmail: sender.fromEmail,
+        jobId: job.id,
+      };
+    }
+
+    // Reserve daily quota slot atomically and send immediately via original sender
+    const nextCount = await this.infra.redis.incr(quotaKey);
+    if (nextCount === 1) await this.infra.redis.expire(quotaKey, 172_800);
 
     const rawCreds = JSON.parse(
       decryptSecret(sender.encryptedCredentials, this.encryptionKey),
@@ -120,7 +199,13 @@ export class UniboxAnalyticsService {
       .set({ isRead: true })
       .where(eq(replies.id, replyId));
 
-    return { ok: true, providerMessageId: sent.providerMessageId, sentAt: sent.acceptedAt };
+    return {
+      ok: true,
+      scheduled: false,
+      senderEmail: sender.fromEmail,
+      providerMessageId: sent.providerMessageId,
+      sentAt: sent.acceptedAt,
+    };
   }
 
   async getOverviewKpis(workspaceId: string) {

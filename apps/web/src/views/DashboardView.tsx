@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   Bot,
+  Filter,
   MailCheck,
   MessageSquareText,
   MousePointerClick,
@@ -11,11 +12,13 @@ import {
 } from 'lucide-react';
 import {
   Badge,
+  Button,
   Card,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
+  Label,
   Progress,
   Select,
   SelectContent,
@@ -149,10 +152,12 @@ export function DashboardView() {
   ];
   const botMax = Math.max(1, ...botItems.map((b) => b.count));
 
+  const hasFilters = selectedCampaignId !== 'all' || selectedTemplateId !== 'all';
+
   return (
     <div className="space-y-6">
-      {/* Header + Filters */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      {/* Header */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <div className="flex items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-foreground">Analytics</h1>
@@ -164,41 +169,63 @@ export function DashboardView() {
             Verified human engagement across campaigns and templates with 4-stage bot &amp; MPP filtering.
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="w-52">
-            <Select value={selectedCampaignId} onValueChange={setSelectedCampaignId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Filter by Campaign" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Campaigns ({campaigns.length})</SelectItem>
-                {campaigns.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="w-52">
-            <Select value={selectedTemplateId} onValueChange={setSelectedTemplateId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Filter by Template" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Templates ({templates.length})</SelectItem>
-                {templates.map((t) => (
-                  <SelectItem key={t.id} value={t.id}>
-                    {t.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
       </div>
+
+      {/* Clean Dedicated Filter Bar with Crisp Dropdowns */}
+      <Card>
+        <CardContent className="flex flex-col gap-4 p-4 sm:flex-row sm:items-end sm:justify-between">
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="space-y-1.5">
+              <Label className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <Filter className="h-3.5 w-3.5" /> Campaign
+              </Label>
+              <Select value={selectedCampaignId} onValueChange={setSelectedCampaignId}>
+                <SelectTrigger className="h-9 w-[240px] bg-background">
+                  <SelectValue placeholder="All Campaigns" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Campaigns ({campaigns.length})</SelectItem>
+                  {campaigns.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>
+                      {c.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-muted-foreground">Template</Label>
+              <Select value={selectedTemplateId} onValueChange={setSelectedTemplateId}>
+                <SelectTrigger className="h-9 w-[240px] bg-background">
+                  <SelectValue placeholder="All Templates" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Templates ({templates.length})</SelectItem>
+                  {templates.map((t) => (
+                    <SelectItem key={t.id} value={t.id}>
+                      {t.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {hasFilters && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setSelectedCampaignId('all');
+                setSelectedTemplateId('all');
+              }}
+            >
+              Reset Filters
+            </Button>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Primary KPI Grid */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -231,7 +258,7 @@ export function DashboardView() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardDescription className="font-medium">Verified Human Click Rate</CardDescription>
-            <MousePointerClick className="h-4 w-4 text-blue-500" />
+            <MousePointerClick className="h-4 w-4 text-foreground" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{totals.clickRate}%</div>
@@ -244,7 +271,7 @@ export function DashboardView() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardDescription className="font-medium">Reply Rate</CardDescription>
-            <MessageSquareText className="h-4 w-4 text-primary" />
+            <MessageSquareText className="h-4 w-4 text-foreground" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{totals.replyRate}%</div>
@@ -335,13 +362,11 @@ export function DashboardView() {
                             <span className="text-xs text-muted-foreground">({c.humanOpenCount})</span>
                           </TableCell>
                           <TableCell className="text-right">
-                            <span className="font-semibold text-blue-600 dark:text-blue-400">
-                              {clickPct}%
-                            </span>{' '}
+                            <span className="font-semibold text-foreground">{clickPct}%</span>{' '}
                             <span className="text-xs text-muted-foreground">({c.humanClickCount})</span>
                           </TableCell>
                           <TableCell className="text-right">
-                            <span className="font-semibold text-primary">{replyPct}%</span>{' '}
+                            <span className="font-semibold text-foreground">{replyPct}%</span>{' '}
                             <span className="text-xs text-muted-foreground">({c.replyCount})</span>
                           </TableCell>
                           <TableCell className="text-right text-muted-foreground">
@@ -382,20 +407,14 @@ export function DashboardView() {
                   {templateMetrics.map((t) => (
                     <TableRow key={t.id}>
                       <TableCell className="font-medium">{t.name}</TableCell>
-                      <TableCell className="max-w-[260px] truncate text-muted-foreground">
-                        {t.subject}
-                      </TableCell>
+                      <TableCell className="text-muted-foreground">{t.subject}</TableCell>
                       <TableCell className="text-right">{t.campaignsCount}</TableCell>
                       <TableCell className="text-right font-medium">{t.sent.toLocaleString()}</TableCell>
                       <TableCell className="text-right font-semibold text-emerald-600 dark:text-emerald-400">
                         {t.openRate}%
                       </TableCell>
-                      <TableCell className="text-right font-semibold text-blue-600 dark:text-blue-400">
-                        {t.clickRate}%
-                      </TableCell>
-                      <TableCell className="text-right font-semibold text-primary">
-                        {t.replyRate}%
-                      </TableCell>
+                      <TableCell className="text-right font-semibold">{t.clickRate}%</TableCell>
+                      <TableCell className="text-right font-semibold">{t.replyRate}%</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

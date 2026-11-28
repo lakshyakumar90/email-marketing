@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   CheckCheck,
+  Clock,
   Inbox,
+  Lock,
   MailOpen,
   Search,
   Send,
@@ -20,7 +22,12 @@ import {
   Switch,
   Textarea,
 } from '../components/ui';
-import { useWorkspace, type ReplyThreadRecord } from '../lib/store';
+import { apiFetch } from '../lib/api';
+import {
+  getSenderEffectiveCap,
+  useWorkspace,
+  type ReplyThreadRecord,
+} from '../lib/store';
 import { cn } from '../lib/utils';
 
 const CATEGORY_LABELS: Record<ReplyThreadRecord['category'], string> = {
@@ -31,7 +38,16 @@ const CATEGORY_LABELS: Record<ReplyThreadRecord['category'], string> = {
 };
 
 export function UniboxView() {
-  const { replies, setReplies, campaigns, templates } = useWorkspace();
+  const {
+    replies,
+    setReplies,
+    campaigns,
+    templates,
+    senders,
+    setSenders,
+    warmupPlans,
+    apiConnected,
+  } = useWorkspace();
 
   const [search, setSearch] = useState('');
   const [campaignFilter, setCampaignFilter] = useState<string>('all');
@@ -70,6 +86,19 @@ export function UniboxView() {
   const activeThread =
     filteredReplies.find((r) => r.id === selectedId) ?? filteredReplies[0] ?? null;
 
+  // Strictly pin replies to the original sender account that emailed this lead
+  const pinnedSender = useMemo(() => {
+    if (!activeThread) return null;
+    return (
+      senders.find((s) => s.id === activeThread.senderId) ??
+      senders.find((s) => s.fromEmail.toLowerCase() === activeThread.senderEmail.toLowerCase()) ??
+      null
+    );
+  }, [activeThread, senders]);
+
+  const pinnedCap = pinnedSender ? getSenderEffectiveCap(pinnedSender, warmupPlans) : 50;
+  const pinnedQuotaReached = pinnedSender ? pinnedSender.sentToday >= pinnedCap : false;
+
   const hasFilters =
     search.trim() !== '' ||
     campaignFilter !== 'all' ||
@@ -100,10 +129,25 @@ export function UniboxView() {
     setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, isRead } : r)));
   };
 
-  const handleSendReply = (e: React.FormEvent) => {
+  const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeThread || !replyDraft.trim()) return;
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+
+    const now = new Date();
+    const nowStr = now.toISOString().replace('T', ' ').slice(0, 16);
+    const tomorrow = new Date(now);
+    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+    const tomorrowLabel = `${tomorrow.toISOString().slice(0, 10)} 00:05 UTC`;
+
+    const isPriorityScheduled = pinnedQuotaReached;
+
+    if (apiConnected) {
+      apiFetch(`/unibox/replies/${activeThread.id}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ bodyHtml: `<p>${replyDraft.trim()}</p>` }),
+      }).catch(() => {});
+    }
+
     setReplies((prev) =>
       prev.map((r) =>
         r.id === activeThread.id
@@ -115,21 +159,32 @@ export function UniboxView() {
                 {
                   id: `msg-${Date.now()}`,
                   direction: 'outbound',
-                  sender: r.senderEmail,
+                  sender: activeThread.senderEmail,
                   body: replyDraft.trim(),
-                  sentAt: nowStr,
+                  sentAt: isPriorityScheduled ? `Scheduled for ${tomorrowLabel}` : nowStr,
+                  deliveryStatus: isPriorityScheduled ? 'scheduled_priority' : 'sent',
+                  scheduledFor: isPriorityScheduled ? tomorrowLabel : undefined,
                 },
               ],
             }
           : r,
       ),
     );
+
+    if (!isPriorityScheduled && pinnedSender) {
+      setSenders((prev) =>
+        prev.map((s) => (s.id === pinnedSender.id ? { ...s, sentToday: s.sentToday + 1 } : s)),
+      );
+    }
+
     setReplyDraft('');
   };
 
+  const unreadCount = replies.filter((r) => !r.isRead).length;
+
   return (
     <div className="flex h-full w-full min-h-0 flex-col bg-background">
-      {/* Top Filter Toolbar (Full Width) */}
+      {/* Top Filter Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-border bg-card px-5 py-3">
         <div className="relative min-w-[220px] flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -192,7 +247,7 @@ export function UniboxView() {
         <div className="flex items-center gap-2 rounded-md border border-border bg-background px-2.5 py-1.5">
           <Switch id="unread-only" checked={unreadOnly} onCheckedChange={setUnreadOnly} />
           <Label htmlFor="unread-only" className="cursor-pointer text-xs">
-            Unread
+            Unread ({unreadCount})
           </Label>
         </div>
 
@@ -206,12 +261,14 @@ export function UniboxView() {
       {/* Full-Height Split Pane */}
       <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12">
         {/* Left Thread List */}
-        <div className="flex min-h-0 flex-col border-r border-border bg-card/50 lg:col-span-4 xl:col-span-4">
+        <div className="flex min-h-0 flex-col border-r border-border bg-card/50 lg:col-span-4">
           <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-2.5 text-xs text-muted-foreground">
             <span>
               {filteredReplies.length} conversation{filteredReplies.length === 1 ? '' : 's'}
             </span>
-            <span>{replies.filter((r) => !r.isRead).length} unread</span>
+            <Badge variant={unreadCount > 0 ? 'default' : 'secondary'} className="text-[10px]">
+              {unreadCount} unread
+            </Badge>
           </div>
 
           <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto">
@@ -231,14 +288,20 @@ export function UniboxView() {
                     className={cn(
                       'flex w-full flex-col gap-1.5 px-4 py-3.5 text-left transition-colors',
                       isSelected ? 'bg-accent' : 'hover:bg-muted/50',
+                      !thread.isRead && 'border-l-2 border-l-foreground',
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
                         {!thread.isRead && (
-                          <span className="h-2 w-2 shrink-0 rounded-full bg-primary" />
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-foreground" />
                         )}
-                        <span className="truncate text-sm font-semibold text-foreground">
+                        <span
+                          className={cn(
+                            'truncate text-sm text-foreground',
+                            !thread.isRead ? 'font-bold' : 'font-medium',
+                          )}
+                        >
                           {thread.leadName}
                         </span>
                       </div>
@@ -279,7 +342,7 @@ export function UniboxView() {
         </div>
 
         {/* Right Full-Height Conversation Pane */}
-        <div className="flex min-h-0 flex-col bg-background lg:col-span-8 xl:col-span-8">
+        <div className="flex min-h-0 flex-col bg-background lg:col-span-8">
           {!activeThread ? (
             <div className="flex flex-1 flex-col items-center justify-center p-10 text-muted-foreground">
               <MailOpen className="mb-2 h-8 w-8 opacity-40" />
@@ -352,20 +415,27 @@ export function UniboxView() {
                       className={cn(
                         'max-w-2xl rounded-xl border px-4 py-3 text-sm leading-relaxed shadow-sm',
                         msg.direction === 'outbound'
-                          ? 'border-primary/20 bg-primary text-primary-foreground'
+                          ? 'border-foreground/15 bg-primary text-primary-foreground'
                           : 'border-border bg-card text-card-foreground',
                       )}
                     >
                       <div
                         className={cn(
-                          'mb-1 flex items-center justify-between gap-4 text-[11px]',
+                          'mb-1.5 flex flex-wrap items-center justify-between gap-3 text-[11px]',
                           msg.direction === 'outbound'
-                            ? 'text-primary-foreground/80'
+                            ? 'text-primary-foreground/75'
                             : 'text-muted-foreground',
                         )}
                       >
                         <span className="font-medium">{msg.sender}</span>
-                        <span>{msg.sentAt}</span>
+                        <span className="flex items-center gap-1.5">
+                          {msg.deliveryStatus === 'scheduled_priority' && (
+                            <Badge variant="warning" className="text-[10px]">
+                              <Clock className="h-3 w-3" /> Priority #1 · Next Day
+                            </Badge>
+                          )}
+                          <span>{msg.sentAt}</span>
+                        </span>
                       </div>
                       <p className="whitespace-pre-wrap">{msg.body}</p>
                     </div>
@@ -373,17 +443,38 @@ export function UniboxView() {
                 ))}
               </div>
 
-              {/* Pinned Bottom Reply Composer */}
+              {/* Pinned Bottom Reply Composer (Strictly Locked to Original Sender + Priority Queue Banner) */}
               <form
                 onSubmit={handleSendReply}
-                className="shrink-0 border-t border-border bg-card p-4"
+                className="shrink-0 space-y-2.5 border-t border-border bg-card p-4"
               >
-                <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
-                  <span>
-                    Replying from <strong className="text-foreground">{activeThread.senderEmail}</strong>{' '}
-                    (preserves RFC 5322 In-Reply-To thread)
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-1.5 text-muted-foreground">
+                    <Lock className="h-3.5 w-3.5 text-foreground" />
+                    Pinned to original sender:{' '}
+                    <strong className="font-mono text-foreground">
+                      {activeThread.senderEmail}
+                    </strong>
                   </span>
+                  {pinnedSender && (
+                    <Badge variant={pinnedQuotaReached ? 'warning' : 'secondary'}>
+                      Today&apos;s quota: {pinnedSender.sentToday}/{pinnedCap}
+                    </Badge>
+                  )}
                 </div>
+
+                {pinnedQuotaReached && (
+                  <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                    <Clock className="h-4 w-4 shrink-0" />
+                    <span>
+                      Daily limit reached ({pinnedSender?.sentToday}/{pinnedCap}) on{' '}
+                      <strong>{activeThread.senderEmail}</strong>. Your reply will be queued at{' '}
+                      <strong>Priority #1 for tomorrow (00:05 UTC)</strong> and dispatched before
+                      regular campaign emails.
+                    </span>
+                  </div>
+                )}
+
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
                   <Textarea
                     value={replyDraft}
@@ -392,7 +483,15 @@ export function UniboxView() {
                     className="min-h-[72px] flex-1 resize-none"
                   />
                   <Button type="submit" disabled={!replyDraft.trim()} className="sm:h-10">
-                    <Send className="h-4 w-4" /> Send Reply
+                    {pinnedQuotaReached ? (
+                      <>
+                        <Clock className="h-4 w-4" /> Schedule Priority Reply
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-4 w-4" /> Send Reply
+                      </>
+                    )}
                   </Button>
                 </div>
               </form>
