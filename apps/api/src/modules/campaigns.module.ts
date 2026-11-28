@@ -59,8 +59,13 @@ export class CampaignsService {
         .limit(100),
     ]);
 
+    const metrics = await this.infra.pool.query(`SELECT count(DISTINCT recipient_id) FILTER (WHERE event_type='open' AND classification='human')::int AS opens, count(DISTINCT recipient_id) FILTER (WHERE event_type='click' AND classification='human')::int AS clicks FROM tracking_events WHERE campaign_id=$1`, [campaignId]);
     return {
       ...campaign,
+      totalHumanOpenCount: campaign.humanOpenCount,
+      totalHumanClickCount: campaign.humanClickCount,
+      humanOpenCount: metrics.rows[0].opens,
+      humanClickCount: metrics.rows[0].clicks,
       template: template ?? null,
       recipients,
     };
@@ -220,7 +225,7 @@ export class CampaignsService {
           'send-email',
           { workspaceId, campaignId, recipientId: inserted[0].id },
           {
-            jobId: `send:${campaignId}:${lead.id}`,
+            jobId: `send-${campaignId}-${lead.id}`,
             delay: enrolled * delayMsPerEmail,
             priority: 10,
             attempts: 3,
@@ -249,7 +254,7 @@ export class CampaignsService {
     const job = await this.infra.queues.campaignDispatch.add(
       'dispatch-campaign',
       { workspaceId, campaignId },
-      { jobId: `dispatch:${campaignId}`, removeOnComplete: 50 },
+      { jobId: `dispatch-${campaignId}`, removeOnComplete: 50 },
     );
 
     return { campaignId, status: 'running', dispatchJobId: job.id };

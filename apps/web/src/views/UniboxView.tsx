@@ -437,7 +437,13 @@ export function UniboxView() {
                           <span>{msg.sentAt}</span>
                         </span>
                       </div>
-                      <p className="whitespace-pre-wrap">{msg.body}</p>
+                      {(() => {
+                        const lines = msg.body.split('\n');
+                        const start = lines.findIndex(line => /^\s*>/.test(line) || /^On .+wrote:\s*$/.test(line) || /^From:\s+/.test(line) || /^-{3,}\s*Original Message/i.test(line));
+                        const reply = start < 0 ? msg.body : lines.slice(0, start).join('\n').trimEnd();
+                        const quoted = start < 0 ? '' : lines.slice(start).join('\n');
+                        return <><p className="whitespace-pre-wrap">{reply}</p>{quoted && <blockquote className="mt-4 whitespace-pre-wrap border-l-2 border-border pl-4 text-sm italic text-muted-foreground"><div className="mb-2 text-xs not-italic">Quoted email history</div>{quoted}</blockquote>}</>;
+                      })()}
                     </div>
                   </div>
                 ))}

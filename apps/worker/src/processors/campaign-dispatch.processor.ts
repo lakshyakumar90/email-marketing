@@ -72,12 +72,12 @@ export function createCampaignDispatchWorker() {
 
         if (!recipient) continue;
 
-        const delayMs = Math.floor(i / senderPool.length) * campaign.minDelaySeconds * 1000;
+        const delayMs = i * campaign.minDelaySeconds * 1000;
         await emailSendQueue.add(
           'send-email',
           { workspaceId, campaignId, recipientId: recipient.id },
           {
-            jobId: `send:${campaignId}:${lead.id}`,
+            jobId: `send-${campaignId}-${lead.id}`,
             delay: delayMs,
             attempts: 4,
             backoff: { type: 'exponential', delay: 15_000 },

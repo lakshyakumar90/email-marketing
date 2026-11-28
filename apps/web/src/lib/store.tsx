@@ -82,6 +82,8 @@ export interface CampaignRecord {
   createdAt: string;
   startedAt: string | null;
   sentCount: number;
+  totalHumanOpenCount?: number;
+  totalHumanClickCount?: number;
   humanOpenCount: number;
   botOpenCount: number;
   humanClickCount: number;
@@ -242,6 +244,8 @@ function mapCampaign(r: Record<string, unknown>): CampaignRecord {
     createdAt: String(r.createdAt ?? ''),
     startedAt: r.startedAt ? String(r.startedAt) : null,
     sentCount: num(r.sentCount),
+    totalHumanOpenCount: num(r.totalHumanOpenCount),
+    totalHumanClickCount: num(r.totalHumanClickCount),
     humanOpenCount: num(r.humanOpenCount),
     botOpenCount: num(r.botOpenCount),
     humanClickCount: num(r.humanClickCount),

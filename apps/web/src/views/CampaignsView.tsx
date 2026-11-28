@@ -179,14 +179,11 @@ export function CampaignsView() {
           minDelaySeconds: delay,
         }),
       });
+      await apiFetch(`/campaigns/${saved.id}/launch`, {method: 'POST'});
       const created: CampaignRecord = {
         id: saved.id,
         name: name.trim(),
-        status: (['draft', 'scheduled', 'running', 'paused', 'completed', 'cancelled'].includes(
-          saved.status,
-        )
-          ? saved.status
-          : 'draft') as CampaignRecord['status'],
+        status: 'running',
         templateId,
         targetAllLeads,
         listIds,
@@ -443,7 +440,7 @@ export function CampaignsView() {
                 {pct(selectedCampaign.humanOpenCount, selectedCampaign.sentCount)}
               </div>
               <p className="text-xs text-muted-foreground">
-                {selectedCampaign.humanOpenCount} human opens
+                {selectedCampaign.humanOpenCount} unique human opens · {selectedCampaign.totalHumanOpenCount ?? 0} total
               </p>
             </CardContent>
           </Card>
@@ -456,7 +453,7 @@ export function CampaignsView() {
                 {pct(selectedCampaign.humanClickCount, selectedCampaign.sentCount)}
               </div>
               <p className="text-xs text-muted-foreground">
-                {selectedCampaign.humanClickCount} human clicks
+                {selectedCampaign.humanClickCount} unique human clicks · {selectedCampaign.totalHumanClickCount ?? 0} total
               </p>
             </CardContent>
           </Card>
