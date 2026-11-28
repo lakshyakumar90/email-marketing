@@ -227,6 +227,7 @@ export function createEmailSendWorker() {
         .update(campaigns)
         .set({ sentCount: sql`${campaigns.sentCount} + 1` })
         .where(eq(campaigns.id, campaignId));
+      await db.execute(sql`UPDATE campaigns c SET status='completed' WHERE c.id=${campaignId} AND c.status='running' AND (SELECT count(*) FROM campaign_recipients r WHERE r.campaign_id=c.id) >= c.total_recipients AND NOT EXISTS (SELECT 1 FROM campaign_recipients r WHERE r.campaign_id=c.id AND r.status='queued')`);
     },
     { connection: bullConnection, concurrency: 20 },
   );

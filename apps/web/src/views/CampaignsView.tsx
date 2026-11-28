@@ -233,14 +233,16 @@ export function CampaignsView() {
     }
   };
 
+  const [deleteTarget, setDeleteTarget] = useState<CampaignRecord | null>(null);
+  const [deleteError, setDeleteError] = useState('');
   const handleDeleteCampaign = async (c: CampaignRecord) => {
-    if (!window.confirm(`Delete campaign "${c.name}"? This cannot be undone.`)) return;
     try {
       await apiFetch(`/campaigns/${c.id}`, { method: 'DELETE' });
       setCampaigns((prev) => prev.filter((item) => item.id !== c.id));
       if (selectedCampaignId === c.id) setSelectedCampaignId(null);
+      setDeleteTarget(null);
     } catch {
-      // Leave the campaign in place if deletion fails.
+      setDeleteError('Could not delete campaign. Please retry.');
     }
   };
 
@@ -933,7 +935,7 @@ export function CampaignsView() {
                             variant="ghost"
                             size="icon-sm"
                             title="Delete Campaign"
-                            onClick={() => void handleDeleteCampaign(c)}
+                            onClick={() => { setDeleteError(''); setDeleteTarget(c); }}
                           >
                             <Trash2 className="h-3.5 w-3.5 text-destructive" />
                           </Button>
@@ -948,6 +950,11 @@ export function CampaignsView() {
         </CardContent>
       </Card>
 
+      <Dialog open={Boolean(deleteTarget)} onOpenChange={open => {if (!open) setDeleteTarget(null);}}>
+        <DialogContent><DialogHeader><DialogTitle>Delete campaign?</DialogTitle><DialogDescription>Delete {deleteTarget?.name}? This cannot be undone.</DialogDescription></DialogHeader>
+        {deleteError && <p role="alert" className="text-destructive">{deleteError}</p>}
+        <DialogFooter><Button variant="outline" onClick={() => setDeleteTarget(null)}>Cancel</Button><Button variant="destructive" onClick={() => deleteTarget && void handleDeleteCampaign(deleteTarget)}>Delete campaign</Button></DialogFooter></DialogContent>
+      </Dialog>
       {/* New Campaign Dialog with Delay Presets & Custom Seconds */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-w-xl">

@@ -50,6 +50,10 @@ export function createCampaignDispatchWorker() {
         .set({ totalRecipients: eligibleLeads.length })
         .where(eq(campaigns.id, campaignId));
 
+      if (eligibleLeads.length === 0) {
+        await db.update(campaigns).set({status: 'completed'}).where(eq(campaigns.id, campaignId));
+        return;
+      }
       const senderPool = campaign.senderIds;
       if (senderPool.length === 0) return;
 
