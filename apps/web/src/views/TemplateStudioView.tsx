@@ -57,6 +57,7 @@ import {
   TabsList,
   TabsTrigger,
 } from '../components/ui';
+import { apiFetch } from '../lib/api';
 import {
   DEFAULT_UNSUBSCRIBE_FOOTER,
   useWorkspace,
@@ -406,48 +407,101 @@ export function TemplateStudioView() {
     }
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     clearSelectedAnchorHighlight();
     const finalHtml = ensureUnsubscribeInHtml(html, includeUnsubscribe);
     setHtml(finalHtml);
     if (activeTemplate) {
-      setTemplates((prev) =>
-        prev.map((t) =>
-          t.id === activeTemplate.id
-            ? {
-                ...t,
-                name: name.trim() || 'Untitled Template',
-                subject: subject.trim(),
-                htmlContent: finalHtml,
-                updatedAt: new Date().toISOString().slice(0, 10),
-              }
-            : t,
-        ),
-      );
+      const payload = {
+        name: name.trim() || 'Untitled Template',
+        subject: subject.trim() || '(no subject)',
+        editorMode: 'html',
+        htmlContent: finalHtml,
+        textContent: null,
+      };
+      try {
+        await apiFetch(`/templates/${activeTemplate.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setTemplates((prev) =>
+          prev.map((t) =>
+            t.id === activeTemplate.id
+              ? {
+                  ...t,
+                  name: payload.name,
+                  subject: payload.subject,
+                  htmlContent: finalHtml,
+                  updatedAt: new Date().toISOString().slice(0, 10),
+                }
+              : t,
+          ),
+        );
+      } catch {
+        // Keep the local edit in the editor if the API is unavailable.
+      }
     }
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
   };
 
-  const handleNewTemplate = () => {
+  const handleNewTemplate = async () => {
     clearSelectedAnchorHighlight();
-    const created: TemplateRecord = {
-      id: `tpl-${Date.now()}`,
-      name: `New Email Template ${templates.length + 1}`,
-      subject: 'Quick note for {{business_name}}',
-      htmlContent: `<h1>Hello {{first_name | default: "there"}},</h1>
+    const htmlContent = `<h1>Hello {{first_name | default: "there"}},</h1>
 <p>Start typing your email here — format headings, bold/italic text, lists, or drag and drop images directly onto the page.</p>
 <p><a href="https://mailforge.io/demo" data-mailforge-cta="true" style="display:inline-block;padding:10px 20px;background-color:#171717;color:#ffffff;border-radius:6px;text-decoration:none;font-weight:600;">Book a Quick Call</a></p>
-${DEFAULT_UNSUBSCRIBE_FOOTER}`,
-      updatedAt: new Date().toISOString().slice(0, 10),
-    };
-    setTemplates((prev) => [created, ...prev]);
-    setActiveId(created.id);
-    setName(created.name);
-    setSubject(created.subject);
-    setHtml(created.htmlContent);
-    setIncludeUnsubscribe(true);
-    setMode('document');
+${DEFAULT_UNSUBSCRIBE_FOOTER}`;
+    try {
+      const created = await apiFetch<{
+        id: string;
+        name: string;
+        subject: string;
+        htmlContent: string;
+        updatedAt: string;
+      }>('/templates', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: `New Email Template ${templates.length + 1}`,
+          subject: 'Quick note for {{business_name}}',
+          editorMode: 'html',
+          htmlContent,
+        }),
+      });
+      const record: TemplateRecord = {
+        id: created.id,
+        name: created.name,
+        subject: created.subject,
+        htmlContent: created.htmlContent,
+        updatedAt: String(created.updatedAt).slice(0, 10),
+      };
+      setTemplates((prev) => [record, ...prev]);
+      setActiveId(record.id);
+      setName(record.name);
+      setSubject(record.subject);
+      setHtml(record.htmlContent);
+      setIncludeUnsubscribe(true);
+      setMode('document');
+    } catch {
+      // Nothing to do when the API is offline.
+    }
+  };
+
+  const handleDeleteTemplate = async () => {
+    if (!activeTemplate) return;
+    if (!window.confirm(`Delete template "${activeTemplate.name}"? This cannot be undone.`)) return;
+    const id = activeTemplate.id;
+    try {
+      await apiFetch(`/templates/${id}`, { method: 'DELETE' });
+      const remaining = templates.filter((t) => t.id !== id);
+      setTemplates(remaining);
+      const next = remaining[0];
+      setActiveId(next?.id ?? '');
+      setName(next?.name ?? 'Untitled Template');
+      setSubject(next?.subject ?? '');
+      setHtml(next?.htmlContent ?? '');
+    } catch {
+      // Leave the template in place if deletion fails.
+    }
   };
 
   const handleFormatCode = () => setHtml((prev) => formatHtml(prev));
@@ -489,6 +543,15 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`,
           </div>
           <Button variant="outline" size="sm" onClick={handleNewTemplate}>
             <Plus className="h-3.5 w-3.5" /> New
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleDeleteTemplate}
+            disabled={!activeTemplate}
+            aria-label="Delete template"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Delete
           </Button>
           <Separator orientation="vertical" className="h-5" />
           <Input

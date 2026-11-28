@@ -155,6 +155,13 @@ export class SendersWarmupService {
       .where(and(eq(senderAccounts.workspaceId, workspaceId), eq(senderAccounts.id, id)));
     return { ok: true };
   }
+
+  async deleteWarmupPlan(workspaceId: string, id: string) {
+    await this.infra.db
+      .delete(warmupPlans)
+      .where(and(eq(warmupPlans.workspaceId, workspaceId), eq(warmupPlans.id, id)));
+    return { ok: true };
+  }
 }
 
 @Controller('senders')
@@ -194,6 +201,11 @@ export class WarmupPlansController {
   @Post()
   create(@WorkspaceId() wsId: string, @Body() body: unknown) {
     return this.service.createWarmupPlan(wsId, parseWithZod(CreateWarmupPlanSchema, body));
+  }
+
+  @Delete(':id')
+  remove(@WorkspaceId() wsId: string, @Param('id') id: string) {
+    return this.service.deleteWarmupPlan(wsId, id);
   }
 }
 

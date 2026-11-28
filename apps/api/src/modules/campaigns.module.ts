@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Injectable,
   Module,
@@ -259,6 +260,15 @@ export class CampaignsService {
     if (!updated) throw new NotFoundException('Campaign not found');
     return updated;
   }
+
+  async remove(workspaceId: string, campaignId: string) {
+    const [deleted] = await this.infra.db
+      .delete(campaigns)
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)))
+      .returning({ id: campaigns.id });
+    if (!deleted) throw new NotFoundException('Campaign not found');
+    return { ok: true };
+  }
 }
 
 @Controller('campaigns')
@@ -323,6 +333,11 @@ export class CampaignsController {
   @Post(':id/cancel')
   cancel(@WorkspaceId() wsId: string, @Param('id') id: string) {
     return this.service.setStatus(wsId, id, 'cancelled');
+  }
+
+  @Delete(':id')
+  remove(@WorkspaceId() wsId: string, @Param('id') id: string) {
+    return this.service.remove(wsId, id);
   }
 }
 

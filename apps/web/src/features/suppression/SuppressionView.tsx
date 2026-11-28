@@ -21,6 +21,7 @@ import {
   TableHeader,
   TableRow,
 } from '../../components/ui';
+import { apiFetch } from '../../lib/api';
 import { useWorkspace, type SuppressionRecord } from '../../lib/store';
 
 export function SuppressionView() {
@@ -39,26 +40,40 @@ export function SuppressionView() {
     });
   }, [suppressions, search, reasonFilter]);
 
-  const handleAdd = (e: React.FormEvent) => {
+  const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = pattern.trim().toLowerCase();
     if (!cleaned) return;
     if (suppressions.some((s) => s.pattern === cleaned)) return;
 
-    setSuppressions((prev) => [
-      {
-        id: `sup-${Date.now()}`,
-        pattern: cleaned,
-        reason,
-        createdAt: new Date().toISOString().slice(0, 10),
-      },
-      ...prev,
-    ]);
-    setPattern('');
+    try {
+      const created = await apiFetch<{ id: string; pattern: string; reason: string; createdAt: string }>(
+        '/suppression',
+        { method: 'POST', body: JSON.stringify({ pattern: cleaned, reason }) },
+      );
+      setSuppressions((prev) => [
+        {
+          id: created.id,
+          pattern: created.pattern,
+          reason: (created.reason as SuppressionRecord['reason']) ?? 'manual',
+          createdAt: String(created.createdAt ?? '').slice(0, 10),
+        },
+        ...prev,
+      ]);
+      setPattern('');
+    } catch {
+      // Keep the entry out of the list if it could not be persisted.
+    }
   };
 
-  const handleRemove = (id: string) => {
-    setSuppressions((prev) => prev.filter((s) => s.id !== id));
+  const handleRemove = async (id: string) => {
+    if (!window.confirm('Remove this suppression rule?')) return;
+    try {
+      await apiFetch(`/suppression/${id}`, { method: 'DELETE' });
+      setSuppressions((prev) => prev.filter((s) => s.id !== id));
+    } catch {
+      // Leave the rule in place if deletion fails.
+    }
   };
 
   return (

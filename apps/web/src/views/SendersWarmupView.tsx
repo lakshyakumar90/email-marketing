@@ -207,8 +207,14 @@ export function SendersWarmupView() {
     setSenders((prev) => prev.map((s) => (s.id === id ? { ...s, isActive } : s)));
   };
 
-  const handleDeleteSender = (id: string) => {
-    setSenders((prev) => prev.filter((s) => s.id !== id));
+  const handleDeleteSender = async (id: string) => {
+    if (!window.confirm('Remove this sending account? This cannot be undone.')) return;
+    try {
+      await apiFetch(`/senders/${id}`, { method: 'DELETE' });
+      setSenders((prev) => prev.filter((s) => s.id !== id));
+    } catch {
+      // Keep the sender visible if deletion fails.
+    }
   };
 
   const handleUpdatePlanDay = (planId: string, day: number, raw: string) => {
@@ -221,7 +227,7 @@ export function SendersWarmupView() {
     );
   };
 
-  const handleCreatePlan = (e: React.FormEvent) => {
+  const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!planName.trim()) return;
     const start = Math.max(1, Number(startCap) || 5);
@@ -231,20 +237,56 @@ export function SendersWarmupView() {
     for (let d = 1; d <= 14; d++) {
       daySchedule[d] = Math.min(max, start + (d - 1) * inc);
     }
-    const created: WarmupPlanRecord = {
-      id: `wp-${Date.now()}`,
-      name: planName.trim(),
-      description: planDesc.trim() || `Starts at ${start}/day, +${inc}/day up to ${max}/day.`,
-      startDailyLimit: start,
-      dailyIncrement: inc,
-      maxDailyLimit: max,
-      daySchedule,
-    };
-    setWarmupPlans((prev) => [...prev, created]);
-    setActivePlanId(created.id);
-    setPlanName('');
-    setPlanDesc('');
-    setPlanModalOpen(false);
+    try {
+      const apiPlan = await apiFetch<{
+        id: string;
+        name: string;
+        startDailyCap: number;
+        dailyIncrement: number;
+        maxDailyCap: number;
+      }>('/warmup-plans', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: planName.trim(),
+          isShared: false,
+          startDailyCap: start,
+          dailyIncrement: inc,
+          maxDailyCap: max,
+          customSchedule: Object.entries(daySchedule).map(([day, maxSends]) => ({
+            day: Number(day),
+            maxSends,
+          })),
+        }),
+      });
+      const created: WarmupPlanRecord = {
+        id: apiPlan.id,
+        name: apiPlan.name,
+        description: planDesc.trim() || `Starts at ${start}/day, +${inc}/day up to ${max}/day.`,
+        startDailyLimit: apiPlan.startDailyCap,
+        dailyIncrement: apiPlan.dailyIncrement,
+        maxDailyLimit: apiPlan.maxDailyCap,
+        daySchedule,
+      };
+      setWarmupPlans((prev) => [...prev, created]);
+      setActivePlanId(created.id);
+      setPlanName('');
+      setPlanDesc('');
+      setPlanModalOpen(false);
+    } catch {
+      // Keep the form open if the API is unavailable.
+    }
+  };
+
+  const handleDeletePlan = async (id: string, name: string) => {
+    if (!window.confirm(`Delete warmup plan "${name}"? This cannot be undone.`)) return;
+    try {
+      await apiFetch(`/warmup-plans/${id}`, { method: 'DELETE' });
+      const remaining = warmupPlans.filter((p) => p.id !== id);
+      setWarmupPlans(remaining);
+      if (activePlanId === id) setActivePlanId(remaining[0]?.id ?? '');
+    } catch {
+      // Leave the plan in place if deletion fails.
+    }
   };
 
   const maxDayValue = activePlan
@@ -397,9 +439,23 @@ export function SendersWarmupView() {
                     <CardHeader className="space-y-2 p-5">
                       <div className="flex items-center justify-between gap-2">
                         <CardTitle className="text-sm font-semibold">{plan.name}</CardTitle>
-                        <Badge variant={isSelected ? 'default' : 'secondary'}>
-                          {assignedCount} sender{assignedCount === 1 ? '' : 's'}
-                        </Badge>
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant={isSelected ? 'default' : 'secondary'}>
+                            {assignedCount} sender{assignedCount === 1 ? '' : 's'}
+                          </Badge>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-1.5"
+                            aria-label={`Delete plan ${plan.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeletePlan(plan.id, plan.name);
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
+                          </Button>
+                        </div>
                       </div>
                       <CardDescription className="text-xs leading-relaxed">
                         {plan.description}

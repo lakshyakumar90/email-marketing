@@ -38,6 +38,7 @@ import {
   TableHeader,
   TableRow,
 } from '../components/ui';
+import { apiFetch } from '../lib/api';
 import { useWorkspace, type LeadRecord } from '../lib/store';
 
 export function LeadsListsView() {
@@ -152,7 +153,7 @@ export function LeadsListsView() {
     setLeadModalOpen(true);
   };
 
-  const handleSaveLead = (e: React.FormEvent) => {
+  const handleSaveLead = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = email.trim().toLowerCase();
     if (!cleaned || !cleaned.includes('@')) return;
@@ -163,28 +164,28 @@ export function LeadsListsView() {
         cleanedCustom[col] = customValues[col].trim();
       }
     }
+    const listIds =
+      targetListMode === 'unassigned'
+        ? []
+        : lists.filter((l) => l.name === targetListMode).map((l) => l.id);
+    const payload = {
+      email: cleaned,
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      company: company.trim(),
+      website: website.trim(),
+      phone: phone.trim(),
+      customFields: cleanedCustom,
+      listIds,
+    };
 
-    if (editingLeadId) {
-      setLeads((prev) =>
-        prev.map((l) =>
-          l.id === editingLeadId
-            ? {
-                ...l,
-                email: cleaned,
-                firstName: firstName.trim(),
-                lastName: lastName.trim(),
-                company: company.trim(),
-                website: website.trim(),
-                phone: phone.trim(),
-                lists: targetListMode === 'unassigned' ? [] : [targetListMode],
-                customFields: cleanedCustom,
-              }
-            : l,
-        ),
+    try {
+      const saved = await apiFetch<{ id: string; createdAt: string }>(
+        editingLeadId ? `/leads/${editingLeadId}` : '/leads',
+        { method: editingLeadId ? 'PATCH' : 'POST', body: JSON.stringify(payload) },
       );
-    } else {
       const record: LeadRecord = {
-        id: `lead-${Date.now()}`,
+        id: saved.id,
         email: cleaned,
         firstName: firstName.trim(),
         lastName: lastName.trim(),
@@ -194,11 +195,17 @@ export function LeadsListsView() {
         status: 'active',
         lists: targetListMode === 'unassigned' ? [] : [targetListMode],
         customFields: cleanedCustom,
-        createdAt: new Date().toISOString().slice(0, 10),
+        createdAt: String(saved.createdAt ?? '').slice(0, 10),
       };
-      setLeads((prev) => [record, ...prev]);
+      if (editingLeadId) {
+        setLeads((prev) => prev.map((l) => (l.id === editingLeadId ? record : l)));
+      } else {
+        setLeads((prev) => [record, ...prev]);
+      }
+      setLeadModalOpen(false);
+    } catch {
+      // Leave the form open if the API is unavailable.
     }
-    setLeadModalOpen(false);
   };
 
   const handleAddColumn = (e: React.FormEvent) => {
@@ -215,17 +222,36 @@ export function LeadsListsView() {
     setCustomLeadColumns((prev) => prev.filter((c) => c !== col));
   };
 
-  const handleCreateList = (e: React.FormEvent) => {
+  const handleCreateList = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newListName.trim();
     if (!name) return;
-    setLists((prev) => [
-      ...prev,
-      { id: `list-${Date.now()}`, name, description: newListDesc.trim() },
-    ]);
-    setNewListName('');
-    setNewListDesc('');
-    setListModalOpen(false);
+    try {
+      const created = await apiFetch<{ id: string; name: string; description: string | null }>(
+        '/lists',
+        { method: 'POST', body: JSON.stringify({ name, description: newListDesc.trim() }) },
+      );
+      setLists((prev) => [
+        ...prev,
+        { id: created.id, name: created.name, description: created.description ?? '' },
+      ]);
+      setNewListName('');
+      setNewListDesc('');
+      setListModalOpen(false);
+    } catch {
+      // Leave the form open if the API is unavailable.
+    }
+  };
+
+  const handleDeleteList = async (id: string, name: string) => {
+    if (!window.confirm(`Delete list "${name}"? Leads will not be deleted.`)) return;
+    try {
+      await apiFetch(`/lists/${id}`, { method: 'DELETE' });
+      setLists((prev) => prev.filter((l) => l.id !== id));
+      setLeads((prev) => prev.map((l) => ({ ...l, lists: l.lists.filter((n) => n !== name) })));
+    } catch {
+      // Leave the list in place if deletion fails.
+    }
   };
 
   const toggleAllVisible = (checked: boolean) => {
@@ -256,10 +282,17 @@ export function LeadsListsView() {
     setSelectedIds(new Set());
   };
 
-  const handleBulkDelete = () => {
+  const handleBulkDelete = async () => {
     if (selectedIds.size === 0) return;
-    setLeads((prev) => prev.filter((l) => !selectedIds.has(l.id)));
-    setSelectedIds(new Set());
+    const ids = [...selectedIds];
+    if (!window.confirm(`Delete ${ids.length} selected lead(s)? This cannot be undone.`)) return;
+    try {
+      await apiFetch('/leads/bulk', { method: 'DELETE', body: JSON.stringify({ ids }) });
+      setLeads((prev) => prev.filter((l) => !ids.includes(l.id)));
+      setSelectedIds(new Set());
+    } catch {
+      // Leave the leads in place if deletion fails.
+    }
   };
 
   const handleCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -796,11 +829,33 @@ export function LeadsListsView() {
       <Dialog open={listModalOpen} onOpenChange={setListModalOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Create Lead List</DialogTitle>
+            <DialogTitle>Manage Lead Lists</DialogTitle>
             <DialogDescription>
-              Group leads into targeted lists for campaign segmentation.
+              Group leads into targeted lists for campaign segmentation. Delete a list from the list
+              below.
             </DialogDescription>
           </DialogHeader>
+          {lists.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
+              <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Existing Lists
+              </div>
+              {lists.map((lst) => (
+                <div key={lst.id} className="flex items-center justify-between gap-2 text-sm">
+                  <span className="truncate font-medium">{lst.name}</span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2"
+                    aria-label={`Delete list ${lst.name}`}
+                    onClick={() => void handleDeleteList(lst.id, lst.name)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
           <form onSubmit={handleCreateList} className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="list-name">List Name *</Label>

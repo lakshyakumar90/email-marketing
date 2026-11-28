@@ -183,3 +183,14 @@ CREATE TABLE IF NOT EXISTS replies (
 );
 
 CREATE INDEX IF NOT EXISTS replies_unibox_filter_idx ON replies (workspace_id, campaign_id, template_id, received_at DESC);
+
+CREATE TABLE IF NOT EXISTS suppression_entries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  pattern TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'manual',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (workspace_id, pattern)
+);
+
+CREATE INDEX IF NOT EXISTS suppression_workspace_idx ON suppression_entries (workspace_id);

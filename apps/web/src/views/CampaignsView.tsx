@@ -11,6 +11,7 @@ import {
   Rocket,
   Search,
   ShieldCheck,
+  Trash2,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -49,6 +50,7 @@ import {
   TabsTrigger,
   Textarea,
 } from '../components/ui';
+import { apiFetch } from '../lib/api';
 import {
   useWorkspace,
   type CampaignRecord,
@@ -144,7 +146,7 @@ export function CampaignsView() {
     );
   };
 
-  const handleCreateCampaign = (e: React.FormEvent) => {
+  const handleCreateCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !templateId || selectedSenderIds.length === 0) return;
 
@@ -158,52 +160,88 @@ export function CampaignsView() {
               return lst ? l.lists.includes(lst.name) : false;
             });
 
-    const created: CampaignRecord = {
-      id: `camp-${Date.now()}`,
-      name: name.trim(),
-      status: 'running',
-      templateId,
-      targetAllLeads: audienceMode === 'all',
-      listIds: audienceMode === 'all' || audienceMode === 'unassigned' ? [] : [audienceMode],
-      senderIds: selectedSenderIds,
-      trackOpens,
-      trackClicks,
-      enableHoneypot,
-      minDelaySeconds: Math.max(5, Number(minDelaySeconds) || 60),
-      createdAt: new Date().toISOString().slice(0, 10),
-      startedAt: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
-      sentCount: 0,
-      humanOpenCount: 0,
-      botOpenCount: 0,
-      humanClickCount: 0,
-      botClickCount: 0,
-      replyCount: 0,
-      bounceCount: 0,
-      unsubscribeCount: 0,
-      botBreakdown: {
-        appleMpp: 0,
-        securityScanners: 0,
-        honeypotTraps: 0,
-        sub5sBursts: 0,
-      },
-      recipients: targetLeads.map((l, idx) => ({
-        id: `rec-${Date.now()}-${idx}`,
-        leadEmail: l.email,
-        leadName: [l.firstName, l.lastName].filter(Boolean).join(' ') || l.email,
-        company: l.company || '—',
-        senderEmail:
-          senderMap.get(selectedSenderIds[idx % selectedSenderIds.length])?.fromEmail ??
-          'sender@mailforge.io',
-        status: 'queued',
-        sentAt: null,
-      })),
-    };
+    const targetAllLeads = audienceMode === 'all' || audienceMode === 'unassigned';
+    const listIds = targetAllLeads ? [] : [audienceMode];
+    const delay = Math.max(5, Number(minDelaySeconds) || 60);
 
-    setCampaigns((prev) => [created, ...prev]);
-    setName('');
-    setCreateOpen(false);
-    setSelectedCampaignId(created.id);
-    setCustomDelayInput(String(created.minDelaySeconds));
+    try {
+      const saved = await apiFetch<{ id: string; status: string; createdAt: string }>('/campaigns', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          templateId,
+          targetAllLeads,
+          listIds,
+          senderIds: selectedSenderIds,
+          trackOpens,
+          trackClicks,
+          enableHoneypot,
+          minDelaySeconds: delay,
+        }),
+      });
+      const created: CampaignRecord = {
+        id: saved.id,
+        name: name.trim(),
+        status: (['draft', 'scheduled', 'running', 'paused', 'completed', 'cancelled'].includes(
+          saved.status,
+        )
+          ? saved.status
+          : 'draft') as CampaignRecord['status'],
+        templateId,
+        targetAllLeads,
+        listIds,
+        senderIds: selectedSenderIds,
+        trackOpens,
+        trackClicks,
+        enableHoneypot,
+        minDelaySeconds: delay,
+        createdAt: String(saved.createdAt ?? '').slice(0, 10),
+        startedAt: null,
+        sentCount: 0,
+        humanOpenCount: 0,
+        botOpenCount: 0,
+        humanClickCount: 0,
+        botClickCount: 0,
+        replyCount: 0,
+        bounceCount: 0,
+        unsubscribeCount: 0,
+        botBreakdown: {
+          appleMpp: 0,
+          securityScanners: 0,
+          honeypotTraps: 0,
+          sub5sBursts: 0,
+        },
+        recipients: targetLeads.map((l, idx) => ({
+          id: `rec-${Date.now()}-${idx}`,
+          leadEmail: l.email,
+          leadName: [l.firstName, l.lastName].filter(Boolean).join(' ') || l.email,
+          company: l.company || '—',
+          senderEmail:
+            senderMap.get(selectedSenderIds[idx % selectedSenderIds.length])?.fromEmail ??
+            'sender@mailforge.io',
+          status: 'queued',
+          sentAt: null,
+        })),
+      };
+      setCampaigns((prev) => [created, ...prev]);
+      setName('');
+      setCreateOpen(false);
+      setSelectedCampaignId(created.id);
+      setCustomDelayInput(String(created.minDelaySeconds));
+    } catch {
+      // Keep the dialog open if the API is unavailable.
+    }
+  };
+
+  const handleDeleteCampaign = async (c: CampaignRecord) => {
+    if (!window.confirm(`Delete campaign "${c.name}"? This cannot be undone.`)) return;
+    try {
+      await apiFetch(`/campaigns/${c.id}`, { method: 'DELETE' });
+      setCampaigns((prev) => prev.filter((item) => item.id !== c.id));
+      if (selectedCampaignId === c.id) setSelectedCampaignId(null);
+    } catch {
+      // Leave the campaign in place if deletion fails.
+    }
   };
 
   const openCampaignDetail = (c: CampaignRecord) => {
@@ -895,6 +933,14 @@ export function CampaignsView() {
                               <Ban className="h-3.5 w-3.5 text-destructive" />
                             </Button>
                           )}
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            title="Delete Campaign"
+                            onClick={() => void handleDeleteCampaign(c)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          </Button>
                         </div>
                       </TableCell>
                     </TableRow>
