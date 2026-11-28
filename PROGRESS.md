@@ -74,3 +74,10 @@
 2. **OAuth2 Interactive Callback Flows & IMAP Sync Daemon**: Add `/api/v1/oauth/google/callback` and `/api/v1/oauth/microsoft/callback`, plus an `imapflow` IDLE loop inside `apps/worker` to feed `reply-sync`.
 3. **Multi-Step Sequence Scheduler**: Extend `email-send.processor.ts` to schedule Step 2 / Step 3 delayed jobs from `campaign_steps` when `stopOnReply` has not been triggered.
 4. **Docker E2E Integration Suite**: Add an automated E2E test against `docker-compose.yml` (PostgreSQL + Redis + Mailpit) verifying CSV import → Campaign dispatch with delay → Live recipient enrollment → Priority next-day reply → Tracking Edge open/click/honeypot/unsubscribe.
+
+## Reliability audit — 2026-11-28 (in progress)
+Previous completion labels above describe implemented surfaces, not verified end-to-end behavior.
+Confirmed runtime failures: missing inbox fetch daemon, Unibox response shape mismatch, missing campaign_recipient columns, browser-only list assignment and CSV imports, discarded campaign recipients during hydration, false verification success after API errors.
+Implemented corrections: SMTP IMAP polling, stable inbound queue IDs, MailForge-reference filtering, Unibox message mapping, additive schema repair, list membership read/write, persisted custom column configuration, CSV lead persistence, sender limit PATCH/UI, scheduled verification, campaign recipient hydration and sender attribution, suppression recheck before sending.
+Live evidence: devtinder93@gmail.com reply to MailForge delivery test is stored and returned with one inbound message by /unibox/replies.
+Still requires audit/implementation: outbound conversation persistence, transactional inbound deduplication, Gmail OAuth/Graph inbound fetch and callbacks, multi-step scheduling, complete campaign pause/resume/retry behavior, SMTP bounce ingestion, public tracking URL configuration, authenticated tenant authorization, full browser regression and campaign lifecycle integration coverage. Do not describe the platform as fully verified.

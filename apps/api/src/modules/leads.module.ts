@@ -12,7 +12,7 @@ import {
   Query,
   Res,
 } from '@nestjs/common';
-import { leads, listLeads } from '@mailforge/db';
+import { leads, listLeads, lists } from '@mailforge/db';
 import {
   CreateLeadSchema,
   CursorPaginationSchema,
@@ -31,6 +31,15 @@ import { parseWithZod, WorkspaceId } from '../common/request.utils';
 export class LeadsService {
   constructor(private readonly infra: InfraService) {}
 
+  async columns(workspaceId: string) {
+    const value = await this.infra.redis.get(`lead-columns:${workspaceId}`);
+    return value ? JSON.parse(value) : null;
+  }
+  async saveColumns(workspaceId: string, columns: string[]) {
+    const names = [...new Set(columns.filter(c => typeof c === 'string').map(c => c.trim()).filter(Boolean))];
+    await this.infra.redis.set(`lead-columns:${workspaceId}`, JSON.stringify(names));
+    return names;
+  }
   async list(
     workspaceId: string,
     query: CursorPaginationQuery & { listId?: string },
@@ -60,7 +69,8 @@ export class LeadsService {
     const items = hasMore ? rows.slice(0, query.limit) : rows;
     const nextCursor = hasMore ? items[items.length - 1].id : null;
 
-    return { items, nextCursor, hasMore };
+    const memberships = items.length ? await this.infra.db.select({leadId: listLeads.leadId, name: lists.name}).from(listLeads).innerJoin(lists, eq(lists.id, listLeads.listId)).where(and(inArray(listLeads.leadId, items.map(item => item.id)), eq(lists.workspaceId, workspaceId))) : [];
+    return { items: items.map(item => ({...item, lists: memberships.filter(m => m.leadId === item.id).map(m => m.name)})), nextCursor, hasMore };
   }
 
   async create(workspaceId: string, dto: CreateLeadDto) {
@@ -100,13 +110,18 @@ export class LeadsService {
   }
 
   async update(workspaceId: string, id: string, dto: UpdateLeadDto) {
+    const { listIds, ...fields } = dto;
     const [updated] = await this.infra.db
       .update(leads)
-      .set({ ...dto, updatedAt: new Date() })
+      .set({ ...fields, updatedAt: new Date() })
       .where(and(eq(leads.workspaceId, workspaceId), eq(leads.id, id)))
       .returning();
 
     if (!updated) throw new NotFoundException('Lead not found');
+    if (dto.listIds !== undefined) {
+      await this.infra.db.delete(listLeads).where(eq(listLeads.leadId, id));
+      if (dto.listIds.length) await this.infra.db.insert(listLeads).values(dto.listIds.map(listId => ({listId, leadId: id}))).onConflictDoNothing();
+    }
     return updated;
   }
 
@@ -158,6 +173,11 @@ export class LeadsService {
 @Controller('leads')
 export class LeadsController {
   constructor(private readonly service: LeadsService) {}
+
+  @Get('columns')
+  columns(@WorkspaceId() wsId: string) { return this.service.columns(wsId); }
+  @Post('columns')
+  saveColumns(@WorkspaceId() wsId: string, @Body() body: {columns: string[]}) { return this.service.saveColumns(wsId, body.columns); }
 
   @Get()
   list(@WorkspaceId() wsId: string, @Query() rawQuery: Record<string, unknown>) {

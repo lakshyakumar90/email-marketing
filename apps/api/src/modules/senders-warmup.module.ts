@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Patch, Post } from '@nestjs/common';
 import { senderAccounts, warmupPlans } from '@mailforge/db';
 import { checkDomainDeliverabilityDns, createEmailProvider } from '@mailforge/providers';
 import {
@@ -34,7 +34,27 @@ export class SendersWarmupService {
     process.env.CREDENTIALS_ENCRYPTION_KEY ??
     '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
+  private verificationTimer?: ReturnType<typeof setInterval>;
   constructor(private readonly infra: InfraService) {}
+  onModuleInit() {
+    void this.verifyDueSenders();
+    this.verificationTimer = setInterval(() => void this.verifyDueSenders(), 3600000);
+  }
+  onModuleDestroy() { if (this.verificationTimer) clearInterval(this.verificationTimer); }
+  private async verifyDueSenders() {
+    try {
+      const rows = await this.infra.db.select({id: senderAccounts.id, workspaceId: senderAccounts.workspaceId}).from(senderAccounts);
+      for (const sender of rows) {
+        const lock = await this.infra.redis.set(`sender-verification-lock:${sender.id}`, '1', 'EX', 300, 'NX');
+        if (!lock) continue;
+        try {
+          const raw = await this.infra.redis.get(`sender-verification:${sender.id}`);
+          if (!raw || Date.now() - Date.parse(JSON.parse(raw).checkedAt) >= 86400000) await this.verifySender(sender.workspaceId, sender.id);
+        } catch (error) { console.error('Sender verification failed', sender.id, error instanceof Error ? error.message : 'Unknown error'); }
+        finally { await this.infra.redis.del(`sender-verification-lock:${sender.id}`); }
+      }
+    } catch (error) { console.error('Daily sender verification unavailable'); }
+  }
 
   async listSenders(workspaceId: string) {
     const rows = await this.infra.db
@@ -61,7 +81,9 @@ export class SendersWarmupService {
         const sentToday = Number(
           (await this.infra.redis.get(`sender:${sender.id}:sent:${today}`)) ?? 0,
         );
-        return { ...sender, sentToday };
+        const cached = await this.infra.redis.get(`sender-verification:${sender.id}`);
+        const verification = cached ? JSON.parse(cached) : null;
+        return { ...sender, sentToday, verification, spfOk: verification?.dns?.hasSpf ?? false, dmarcOk: verification?.dns?.hasDmarc ?? false };
       }),
     );
     return enriched;
@@ -113,7 +135,16 @@ export class SendersWarmupService {
     const domain = sender.fromEmail.split('@')[1];
     const dns = await checkDomainDeliverabilityDns(domain);
 
-    return { connection, dns };
+    const result = { connection, dns, checkedAt: new Date().toISOString() };
+    await this.infra.redis.set(`sender-verification:${sender.id}`, JSON.stringify(result));
+    return result;
+  }
+
+  async updateSender(workspaceId: string, id: string, body: unknown) {
+    const patch = parseWithZod(z.object({dailyLimit: z.number().int().min(1).max(100000).optional(), isActive: z.boolean().optional(), warmupEnabled: z.boolean().optional(), warmupPlanId: z.string().uuid().nullable().optional()}), body);
+    const [updated] = await this.infra.db.update(senderAccounts).set(patch).where(and(eq(senderAccounts.workspaceId, workspaceId), eq(senderAccounts.id, id))).returning({id: senderAccounts.id});
+    if (!updated) throw new NotFoundException('Sender account not found');
+    return updated;
   }
 
   async listWarmupPlans(workspaceId: string) {
@@ -176,6 +207,11 @@ export class SendersController {
   @Post()
   create(@WorkspaceId() wsId: string, @Body() body: unknown) {
     return this.service.createSender(wsId, body);
+  }
+
+  @Patch(':id')
+  update(@WorkspaceId() wsId: string, @Param('id') id: string, @Body() body: unknown) {
+    return this.service.updateSender(wsId, id, body);
   }
 
   @Post(':id/verify')

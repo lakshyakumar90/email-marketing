@@ -1,3 +1,4 @@
+import { syncInboxes, inboxQueue } from './inbox-sync';
 import { emailSendQueue, pool, redis, warmupTickQueue } from './config';
 import { createCampaignDispatchWorker } from './processors/campaign-dispatch.processor';
 import { createCsvImportWorker } from './processors/csv-import.processor';
@@ -12,7 +13,9 @@ const workers = [
   createReplySyncWorker(),
 ];
 
+const inboxTimer = setInterval(() => void syncInboxes(), 60000);
 async function start() {
+  void syncInboxes();
   await warmupTickQueue.add(
     'daily-warmup-increment',
     {},
@@ -22,8 +25,10 @@ async function start() {
 }
 
 async function shutdown() {
+  clearInterval(inboxTimer);
   await Promise.all([
     ...workers.map((w) => w.close()),
+    inboxQueue.close(),
     emailSendQueue.close(),
     warmupTickQueue.close(),
     redis.quit(),

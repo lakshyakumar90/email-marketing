@@ -122,11 +122,11 @@ export function UniboxView() {
   };
 
   const handleCategoryChange = (id: string, category: ReplyThreadRecord['category']) => {
-    setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, category } : r)));
+    apiFetch(`/unibox/replies/${id}`, {method: "PATCH", body: JSON.stringify({category})}).then(() => setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, category } : r)))).catch(() => window.alert("Could not save category"));
   };
 
   const handleToggleRead = (id: string, isRead: boolean) => {
-    setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, isRead } : r)));
+    apiFetch(`/unibox/replies/${id}`, {method: "PATCH", body: JSON.stringify({isRead})}).then(() => setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, isRead } : r)))).catch(() => window.alert("Could not save read status"));
   };
 
   const handleSendReply = async (e: React.FormEvent) => {
@@ -142,10 +142,10 @@ export function UniboxView() {
     const isPriorityScheduled = pinnedQuotaReached;
 
     if (apiConnected) {
-      apiFetch(`/unibox/replies/${activeThread.id}/respond`, {
+      try { await apiFetch(`/unibox/replies/${activeThread.id}/respond`, {
         method: 'POST',
         body: JSON.stringify({ bodyHtml: `<p>${replyDraft.trim()}</p>` }),
-      }).catch(() => {});
+      }); } catch { window.alert("Reply could not be sent. Please retry."); return; }
     }
 
     setReplies((prev) =>

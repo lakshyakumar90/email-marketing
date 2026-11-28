@@ -4,6 +4,7 @@ import {
   campaigns,
   leads,
   senderAccounts,
+  suppressionEntries,
   templates,
   warmupPlans,
 } from '@mailforge/db';
@@ -22,7 +23,7 @@ import {
   type ProviderType,
 } from '@mailforge/shared';
 import { Worker, type Job } from 'bullmq';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { bullConnection, db, emailSendQueue, redis, WORKER_ENV } from '../config';
 
 interface PriorityReplyJobData {
@@ -121,6 +122,10 @@ export function createEmailSendWorker() {
       ]);
 
       if (!lead || lead.status !== 'active' || !sender || !sender.isActive || !template) return;
+
+      const suppression = await db.select({pattern: suppressionEntries.pattern}).from(suppressionEntries).where(eq(suppressionEntries.workspaceId, workspaceId));
+      const address = lead.email.toLowerCase();
+      if (suppression.some(entry => [address, `@${address.split('@')[1]}`].includes(entry.pattern.toLowerCase()))) return;
 
       // Resolve effective daily send cap (custom warmup plan OR sender dailyLimit)
       let effectiveCap = sender.dailyLimit;

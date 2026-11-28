@@ -208,18 +208,18 @@ export function LeadsListsView() {
     }
   };
 
-  const handleAddColumn = (e: React.FormEvent) => {
+  const handleAddColumn = async (e: React.FormEvent) => {
     e.preventDefault();
     const col = newColumnName.trim();
     if (!col) return;
     if (!customLeadColumns.some((c) => c.toLowerCase() === col.toLowerCase())) {
-      setCustomLeadColumns((prev) => [...prev, col]);
+      try { const next = [...customLeadColumns, col]; await apiFetch("/leads/columns", {method: "POST", body: JSON.stringify({columns: next})}); setCustomLeadColumns(next); } catch { window.alert("Could not save column"); return; }
     }
     setNewColumnName('');
   };
 
-  const handleRemoveColumn = (col: string) => {
-    setCustomLeadColumns((prev) => prev.filter((c) => c !== col));
+  const handleRemoveColumn = async (col: string) => {
+    try { const next = customLeadColumns.filter(c => c !== col); await apiFetch("/leads/columns", {method: "POST", body: JSON.stringify({columns: next})}); setCustomLeadColumns(next); } catch { window.alert("Could not remove column"); }
   };
 
   const handleCreateList = async (e: React.FormEvent) => {
@@ -267,19 +267,16 @@ export function LeadsListsView() {
     });
   };
 
-  const handleBulkAssign = (target: string) => {
+  const handleBulkAssign = async (target: string) => {
     if (!target || selectedIds.size === 0) return;
-    setLeads((prev) =>
-      prev.map((lead) => {
-        if (!selectedIds.has(lead.id)) return lead;
-        if (target === '__unassigned__') return { ...lead, lists: [] };
-        return lead.lists.includes(target)
-          ? lead
-          : { ...lead, lists: [...lead.lists, target] };
-      }),
-    );
-    setAssignListTarget('');
-    setSelectedIds(new Set());
+    try {
+      for (const lead of leads.filter(l => selectedIds.has(l.id))) {
+        const names = target === '__unassigned__' ? [] : [...new Set([...lead.lists, target])];
+        await apiFetch(`/leads/${lead.id}`, {method: 'PATCH', body: JSON.stringify({listIds: lists.filter(l => names.includes(l.name)).map(l => l.id)})});
+        setLeads(prev => prev.map(l => l.id === lead.id ? {...l, lists: names} : l));
+      }
+      setAssignListTarget(''); setSelectedIds(new Set());
+    } catch { window.alert('Could not save list assignment. Please retry.'); }
   };
 
   const handleBulkDelete = async () => {
@@ -299,7 +296,7 @@ export function LeadsListsView() {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const text = String(reader.result ?? '');
       const lines = text
         .split(/\r?\n/)
@@ -357,7 +354,13 @@ export function LeadsListsView() {
         });
       }
       if (imported.length > 0) {
-        setLeads((prev) => [...imported, ...prev]);
+        try {
+          for (const lead of imported) {
+            const saved = await apiFetch<{id: string}>("/leads", {method: "POST", body: JSON.stringify({...lead, listIds: lists.filter(list => lead.lists.includes(list.name)).map(list => list.id)})});
+            setLeads(prev => [{...lead, id: saved.id}, ...prev.filter(item => item.id !== saved.id)]);
+          }
+          await apiFetch('/leads/columns', {method: 'POST', body: JSON.stringify({columns: [...new Set([...customLeadColumns, ...extraCols.map(col => col.name)])]})});
+        } catch { window.alert('Import stopped because a lead could not be saved. Already saved leads remain available.'); }
       }
     };
     reader.readAsText(file);
@@ -556,7 +559,7 @@ export function LeadsListsView() {
                 </TableHead>
                 <TableHead>Lead</TableHead>
                 <TableHead>Company</TableHead>
-                <TableHead>Website</TableHead>
+                <TableHead>Website</TableHead><TableHead>Phone</TableHead>
                 <TableHead>List Assignment</TableHead>
                 <TableHead>Last Template</TableHead>
                 {customLeadColumns.map((col) => (
@@ -599,7 +602,7 @@ export function LeadsListsView() {
                     <TableCell className="text-xs text-muted-foreground">
                       {lead.website || 'â€”'}
                     </TableCell>
-                    <TableCell>
+                    <TableCell>{lead.phone || "—"}</TableCell><TableCell>
                       {lead.lists.length === 0 ? (
                         <Badge variant="outline" className="gap-1 text-muted-foreground">
                           <Globe className="h-3 w-3" /> Unassigned (Global)

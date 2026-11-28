@@ -11,7 +11,7 @@ import {
   Patch,
   Post,
 } from '@nestjs/common';
-import { campaignRecipients, campaigns, leads, suppressionEntries, templates } from '@mailforge/db';
+import { campaignRecipients, campaigns, leads, senderAccounts, suppressionEntries, templates } from '@mailforge/db';
 import { CreateCampaignSchema, type CreateCampaignDto } from '@mailforge/shared';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { InfraService } from '../common/infra.module';
@@ -21,12 +21,13 @@ import { parseWithZod, WorkspaceId } from '../common/request.utils';
 export class CampaignsService {
   constructor(private readonly infra: InfraService) {}
 
-  findAll(workspaceId: string) {
-    return this.infra.db
+  async findAll(workspaceId: string) {
+    const rows = await this.infra.db
       .select()
       .from(campaigns)
       .where(eq(campaigns.workspaceId, workspaceId))
       .orderBy(desc(campaigns.createdAt));
+    return Promise.all(rows.map(row => this.findOne(workspaceId, row.id)));
   }
 
   async findOne(workspaceId: string, campaignId: string) {
@@ -46,12 +47,14 @@ export class CampaignsService {
           sentAt: campaignRecipients.sentAt,
           deliveredAt: campaignRecipients.deliveredAt,
           honeypotTriggered: campaignRecipients.honeypotTriggered,
+          senderEmail: senderAccounts.fromEmail,
           email: leads.email,
           firstName: leads.firstName,
           company: leads.company,
         })
         .from(campaignRecipients)
         .leftJoin(leads, eq(campaignRecipients.leadId, leads.id))
+        .leftJoin(senderAccounts, eq(campaignRecipients.senderId, senderAccounts.id))
         .where(eq(campaignRecipients.campaignId, campaignId))
         .limit(100),
     ]);
@@ -174,7 +177,8 @@ export class CampaignsService {
     const suppressedSet = new Set(suppressedRows.map((s) => s.pattern.toLowerCase()));
 
     const candidateLeads = await this.infra.db
-      .select({ id: leads.id, email: leads.email, status: leads.status })
+      .select({ id: leads.id, senderEmail: senderAccounts.fromEmail,
+          email: leads.email, status: leads.status })
       .from(leads)
       .where(
         and(

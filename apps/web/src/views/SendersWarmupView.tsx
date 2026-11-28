@@ -197,7 +197,7 @@ export function SendersWarmupView() {
     setTimeout(() => {
       setVerifyMessage((prev) => ({
         ...prev,
-        [sender.id]: 'Connection & DNS SPF/DMARC verified',
+        [sender.id]: 'Verification failed. Please retry; no verification result was saved.',
       }));
       setVerifyingId(null);
     }, 350);
@@ -406,6 +406,14 @@ export function SendersWarmupView() {
                         </Badge>
                       </div>
                       <div className="text-muted-foreground">
+                        <Button variant="outline" size="sm" onClick={async () => {
+                          const value = window.prompt('Daily sending limit', String(sender.dailyLimit));
+                          if (value === null) return;
+                          const limit = Number(value);
+                          if (!Number.isInteger(limit) || limit < 1 || limit > 100000) { window.alert('Enter a whole number from 1 to 100000'); return; }
+                          try { await apiFetch(`/senders/${sender.id}`, {method: 'PATCH', body: JSON.stringify({dailyLimit: limit})}); setSenders(prev => prev.map(s => s.id === sender.id ? {...s, dailyLimit: limit} : s)); }
+                          catch { window.alert('Could not save sending limit'); }
+                        }}>Edit daily limit</Button>
                         {sender.warmupEnabled && plan
                           ? `Warmup Day ${sender.warmupDay} · ${plan.name}`
                           : `Fixed cap (${sender.dailyLimit}/day)`}

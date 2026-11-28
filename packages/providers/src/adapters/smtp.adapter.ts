@@ -1,3 +1,5 @@
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
 import nodemailer, { type Transporter } from 'nodemailer';
 import type {
   EmailProviderAdapter,
@@ -10,7 +12,7 @@ export class SmtpAdapter implements EmailProviderAdapter {
   readonly provider = 'smtp' as const;
   private readonly transporter: Transporter;
 
-  constructor(credentials: SmtpCredentials) {
+  constructor(private readonly credentials: SmtpCredentials) {
     this.transporter = nodemailer.createTransport({
       host: credentials.host,
       port: credentials.port,
@@ -22,6 +24,26 @@ export class SmtpAdapter implements EmailProviderAdapter {
         ? { user: credentials.user, pass: credentials.pass }
         : undefined,
     });
+  }
+
+  async fetchRepliesSince(since: Date) {
+    const c = this.credentials;
+    const host = c.imapHost ?? (c.host === 'smtp.gmail.com' ? 'imap.gmail.com' : undefined);
+    if (!host) throw new Error('Configure IMAP host to receive replies');
+    const client = new ImapFlow({host, port: c.imapPort ?? 993, secure: true, auth: {user: c.user, pass: c.pass}, logger: false});
+    try {
+      await client.connect();
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        const result = [];
+        for await (const item of client.fetch({since}, {source: true, uid: true})) {
+          if (!item.source) continue;
+          const mail = await simpleParser(item.source);
+          result.push({providerMessageId: mail.messageId ?? String(item.uid), fromEmail: mail.from?.value[0]?.address ?? '', subject: mail.subject ?? '', bodyText: mail.text ?? '', bodyHtml: mail.html || undefined, inReplyTo: mail.inReplyTo, references: typeof mail.references === 'string' ? [mail.references] : mail.references, receivedAt: mail.date ?? new Date()});
+        }
+        return result;
+      } finally { lock.release(); }
+    } finally { await client.logout().catch(() => {}); }
   }
 
   async verifyConnection(): Promise<{ ok: boolean; error?: string }> {

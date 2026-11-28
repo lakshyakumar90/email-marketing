@@ -187,6 +187,7 @@ function mapLead(r: ApiLead): LeadRecord {
 }
 
 function mapSender(r: {
+  spfOk?: boolean; dmarcOk?: boolean;
   id: string;
   provider: string;
   fromName: string;
@@ -214,8 +215,8 @@ function mapSender(r: {
     warmupEnabled: Boolean(r.warmupEnabled),
     warmupDay: r.warmupDay ?? 1,
     warmupPlanId: r.warmupPlanId ?? null,
-    spfOk: false,
-    dmarcOk: false,
+    spfOk: r.spfOk ?? false,
+    dmarcOk: r.dmarcOk ?? false,
     isActive: Boolean(r.isActive),
   };
 }
@@ -254,7 +255,9 @@ function mapCampaign(r: Record<string, unknown>): CampaignRecord {
       honeypotTraps: 0,
       sub5sBursts: 0,
     },
-    recipients: [],
+    recipients: Array.isArray(r.recipients) ? r.recipients.map((item: Record<string, unknown>) => ({
+      id: String(item.id), leadEmail: String(item.email ?? ''), leadName: String(item.firstName ?? ''), company: String(item.company ?? ''), senderEmail: String(item.senderEmail ?? ''), status: String(item.status) as CampaignRecipientRecord['status'], sentAt: item.sentAt ? String(item.sentAt) : null,
+    })) : [],
   };
 }
 
@@ -325,7 +328,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       (leadsRes.items ?? []).forEach((lead) =>
         Object.keys(lead.customFields ?? {}).forEach((key) => columns.add(key)),
       );
-      setCustomLeadColumns([...columns]);
+      const savedColumns = await loadApiData<string[] | null>("/leads/columns", null);
+      setCustomLeadColumns(savedColumns ?? [...columns]);
       setLists(
         listsRes.map((l) => ({ id: l.id, name: l.name, description: l.description ?? '' })),
       );

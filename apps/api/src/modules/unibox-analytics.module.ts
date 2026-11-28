@@ -38,7 +38,7 @@ export class UniboxAnalyticsService {
 
   constructor(private readonly infra: InfraService) {}
 
-  listReplies(
+  async listReplies(
     workspaceId: string,
     filters: {
       campaignId?: string;
@@ -66,12 +66,14 @@ export class UniboxAnalyticsService {
       );
     }
 
-    return this.infra.db
+    const rows = await this.infra.db
       .select()
       .from(replies)
       .where(and(...conditions))
       .orderBy(desc(replies.receivedAt))
       .limit(100);
+    const senders = await this.infra.db.select().from(senderAccounts).where(eq(senderAccounts.workspaceId, workspaceId));
+    return rows.map(row => ({...row, leadName: row.fromEmail, company: '', campaignName: '', templateName: '', senderEmail: senders.find(s => s.id === row.senderId)?.fromEmail ?? '', snippet: row.bodyText?.slice(0, 160) ?? '', messages: [{id: row.id, direction: 'inbound', sender: row.fromEmail, body: row.bodyText ?? '', sentAt: row.receivedAt}]}));
   }
 
   async updateReply(workspaceId: string, id: string, patch: { isRead?: boolean; category?: string }) {
