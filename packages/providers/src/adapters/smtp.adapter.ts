@@ -33,16 +33,24 @@ export class SmtpAdapter implements EmailProviderAdapter {
     const client = new ImapFlow({host, port: c.imapPort ?? 993, secure: true, auth: {user: c.user, pass: c.pass}, logger: false});
     try {
       await client.connect();
-      const lock = await client.getMailboxLock('INBOX');
+      const folders = (await client.list()).filter(folder => folder.path === 'INBOX' || ['\\All', '\\Junk'].includes(folder.specialUse ?? ''));
+      const result: import('../types').InboundReplyMessage[] = [];
+      const seen = new Set<string>();
+      for (const folder of folders) {
+      const lock = await client.getMailboxLock(folder.path);
       try {
-        const result = [];
+
         for await (const item of client.fetch({since}, {source: true, uid: true})) {
           if (!item.source) continue;
           const mail = await simpleParser(item.source);
-          result.push({providerMessageId: mail.messageId ?? String(item.uid), fromEmail: mail.from?.value[0]?.address ?? '', subject: mail.subject ?? '', bodyText: mail.text ?? '', bodyHtml: mail.html || undefined, inReplyTo: mail.inReplyTo, references: typeof mail.references === 'string' ? [mail.references] : mail.references, receivedAt: mail.date ?? new Date()});
+          const id = mail.messageId ?? `${folder.path}:${item.uid}`;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          result.push({providerMessageId: id, fromEmail: mail.from?.value[0]?.address ?? '', subject: mail.subject ?? '', bodyText: mail.text ?? '', bodyHtml: mail.html || undefined, inReplyTo: mail.inReplyTo, references: typeof mail.references === 'string' ? [mail.references] : mail.references, receivedAt: mail.date ?? new Date()});
         }
-        return result;
       } finally { lock.release(); }
+      }
+      return result;
     } finally { await client.logout().catch(() => {}); }
   }
 

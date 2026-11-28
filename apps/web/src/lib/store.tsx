@@ -353,6 +353,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    const refreshReplies = async () => {
+      try { const rows = await apiFetch<ReplyThreadRecord[]>('/unibox/replies'); if (!cancelled) setReplies(rows); } catch { /* Keep existing messages during network errors. */ }
+    };
+    const timer = setInterval(() => void refreshReplies(), 15000);
+    window.addEventListener('focus', refreshReplies);
+    return () => { cancelled = true; clearInterval(timer); window.removeEventListener('focus', refreshReplies); };
+  }, []);
+
   const updateCampaignStatus = (id: string, status: CampaignRecord['status']) => {
     setCampaigns((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
     if (apiConnected) {

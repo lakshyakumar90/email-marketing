@@ -18,7 +18,7 @@ export async function syncInboxes() {
     const key = `inbox-sync:${sender.id}`;
     const since = await redis.get(key);
     const started = new Date();
-    const messages = await provider.fetchRepliesSince(since ? new Date(since) : new Date(Date.now() - 7 * 86400000));
+    const messages = await provider.fetchRepliesSince(since ? new Date(Date.parse(since) - 86400000) : new Date(Date.now() - 7 * 86400000));
     for (const message of messages) {
       if (![message.inReplyTo, ...(message.references ?? [])].some(value => value?.includes('<mf-'))) continue;
       const hash = createHash('sha256').update(sender.id + message.providerMessageId).digest('hex');
