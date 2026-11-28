@@ -44,7 +44,7 @@ function pct(part: number, total: number): number {
 }
 
 export function DashboardView() {
-  const { campaigns, templates, apiConnected } = useWorkspace();
+  const { campaigns, templates, senders, apiConnected } = useWorkspace();
   const [selectedCampaignId, setSelectedCampaignId] = useState<string>('all');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('all');
 
@@ -281,6 +281,57 @@ export function DashboardView() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Sending Accounts */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <div>
+            <CardTitle>Sending Accounts</CardTitle>
+            <CardDescription>
+              The email accounts used to send campaigns. Manage them in Senders &amp; Warmup.
+            </CardDescription>
+          </div>
+          <Badge variant="secondary">{senders.length} connected</Badge>
+        </CardHeader>
+        <CardContent className="p-0">
+          {senders.length === 0 ? (
+            <div className="px-6 py-10 text-center text-sm text-muted-foreground">
+              No sending accounts connected yet.
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>From Name</TableHead>
+                  <TableHead>Sending Email</TableHead>
+                  <TableHead>Provider</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead className="text-right">Sent Today / Limit</TableHead>
+                  <TableHead className="text-right">Warmup</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {senders.map((sender) => (
+                  <TableRow key={sender.id}>
+                    <TableCell className="font-medium">{sender.fromName}</TableCell>
+                    <TableCell className="font-mono text-xs">{sender.fromEmail}</TableCell>
+                    <TableCell>{sender.provider.toUpperCase()}</TableCell>
+                    <TableCell>
+                      <Badge variant={sender.isActive ? 'success' : 'secondary'}>
+                        {sender.isActive ? 'Active' : 'Inactive'}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-right">
+                      {sender.sentToday} / {sender.dailyLimit}
+                    </TableCell>
+                    <TableCell className="text-right">Day {sender.warmupDay}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Detailed Breakdown Tabs */}
       <Tabs defaultValue="campaigns" className="space-y-4">
