@@ -5,10 +5,16 @@ import {
   Flame,
   Inbox,
   LayoutDashboard,
+  Moon,
   Rocket,
+  Sun,
   Users,
 } from 'lucide-react';
+import { Badge, Button, Separator } from './components/ui';
 import { SuppressionView } from './features/suppression/SuppressionView';
+import { useWorkspace } from './lib/store';
+import { useTheme } from './lib/theme';
+import { cn } from './lib/utils';
 import { CampaignsView } from './views/CampaignsView';
 import { DashboardView } from './views/DashboardView';
 import { LeadsListsView } from './views/LeadsListsView';
@@ -41,18 +47,41 @@ const NAV_ITEMS: Array<{
 
 export function App() {
   const [active, setActive] = useState<NavKey>('dashboard');
+  const { theme, toggleTheme } = useTheme();
+  const { replies, campaigns } = useWorkspace();
+
+  const unreadReplies = replies.filter((r) => !r.isRead).length;
+  const runningCampaigns = campaigns.filter((c) => c.status === 'running').length;
+  const isFullViewportView = active === 'unibox' || active === 'templates';
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900">
-      <aside className="w-60 shrink-0 border-r border-slate-200 bg-white px-4 py-5">
-        <div className="mb-6 flex items-center gap-2 px-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600 font-bold text-white text-sm">
-            M
+    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground font-sans">
+      {/* Sidebar */}
+      <aside className="flex w-64 shrink-0 flex-col border-r border-border bg-card">
+        <div className="flex h-14 items-center justify-between px-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-sm font-bold text-primary-foreground shadow-sm">
+              M
+            </div>
+            <div className="leading-tight">
+              <div className="text-sm font-semibold tracking-tight text-foreground">MailForge</div>
+              <div className="text-[11px] text-muted-foreground">Outreach Engine</div>
+            </div>
           </div>
-          <span className="font-semibold tracking-tight text-slate-900">MailForge</span>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-label="Toggle theme"
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </Button>
         </div>
 
-        <nav className="space-y-1">
+        <Separator />
+
+        <nav className="flex-1 space-y-1 overflow-y-auto p-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = active === item.key;
@@ -61,30 +90,79 @@ export function App() {
                 key={item.key}
                 type="button"
                 onClick={() => setActive(item.key)}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                className={cn(
+                  'flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors',
                   isActive
-                    ? 'bg-blue-50 text-blue-700'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
+                    ? 'bg-primary text-primary-foreground shadow-sm'
+                    : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
+                )}
               >
-                <Icon className="h-4 w-4" />
-                {item.label}
+                <span className="flex items-center gap-2.5">
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </span>
+                {item.key === 'unibox' && unreadReplies > 0 && (
+                  <Badge
+                    variant={isActive ? 'secondary' : 'info'}
+                    className="h-5 px-1.5 text-[11px]"
+                  >
+                    {unreadReplies}
+                  </Badge>
+                )}
+                {item.key === 'campaigns' && runningCampaigns > 0 && (
+                  <Badge
+                    variant={isActive ? 'secondary' : 'success'}
+                    className="h-5 px-1.5 text-[11px]"
+                  >
+                    {runningCampaigns}
+                  </Badge>
+                )}
               </button>
             );
           })}
         </nav>
+
+        <Separator />
+
+        <div className="p-3">
+          <div className="flex items-center justify-between rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
+            <span className="text-muted-foreground">Theme</span>
+            <Button variant="outline" size="sm" onClick={toggleTheme} className="h-7 gap-1.5 px-2.5">
+              {theme === 'dark' ? (
+                <>
+                  <Sun className="h-3.5 w-3.5" /> Light
+                </>
+              ) : (
+                <>
+                  <Moon className="h-3.5 w-3.5" /> Dark
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
       </aside>
 
-      <main className="flex-1 p-6 lg:p-8">
-        <div className="mx-auto max-w-6xl">
-          {active === 'dashboard' && <DashboardView />}
-          {active === 'leads' && <LeadsListsView />}
-          {active === 'senders' && <SendersWarmupView />}
-          {active === 'templates' && <TemplateStudioView />}
-          {active === 'campaigns' && <CampaignsView />}
-          {active === 'unibox' && <UniboxView />}
-          {active === 'suppression' && <SuppressionView />}
-        </div>
+      {/* Main Content */}
+      <main
+        className={cn(
+          'flex min-w-0 flex-1 flex-col bg-background',
+          isFullViewportView ? 'overflow-hidden' : 'overflow-y-auto',
+        )}
+      >
+        {isFullViewportView ? (
+          <div className="flex h-full w-full min-h-0 flex-1 flex-col">
+            {active === 'templates' && <TemplateStudioView />}
+            {active === 'unibox' && <UniboxView />}
+          </div>
+        ) : (
+          <div className="mx-auto w-full max-w-7xl px-6 py-6 lg:px-8">
+            {active === 'dashboard' && <DashboardView />}
+            {active === 'leads' && <LeadsListsView />}
+            {active === 'senders' && <SendersWarmupView />}
+            {active === 'campaigns' && <CampaignsView />}
+            {active === 'suppression' && <SuppressionView />}
+          </div>
+        )}
       </main>
     </div>
   );

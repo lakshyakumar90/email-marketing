@@ -9,7 +9,7 @@ import {
   Param,
   Post,
 } from '@nestjs/common';
-import { campaigns } from '@mailforge/db';
+import { campaignRecipients, campaigns, leads, templates } from '@mailforge/db';
 import { CreateCampaignSchema, type CreateCampaignDto } from '@mailforge/shared';
 import { and, desc, eq } from 'drizzle-orm';
 import { InfraService } from '../common/infra.module';
@@ -25,6 +25,40 @@ export class CampaignsService {
       .from(campaigns)
       .where(eq(campaigns.workspaceId, workspaceId))
       .orderBy(desc(campaigns.createdAt));
+  }
+
+  async findOne(workspaceId: string, campaignId: string) {
+    const [campaign] = await this.infra.db
+      .select()
+      .from(campaigns)
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)));
+    if (!campaign) throw new NotFoundException('Campaign not found');
+
+    const [[template], recipients] = await Promise.all([
+      this.infra.db.select().from(templates).where(eq(templates.id, campaign.templateId)),
+      this.infra.db
+        .select({
+          id: campaignRecipients.id,
+          leadId: campaignRecipients.leadId,
+          status: campaignRecipients.status,
+          sentAt: campaignRecipients.sentAt,
+          deliveredAt: campaignRecipients.deliveredAt,
+          honeypotTriggered: campaignRecipients.honeypotTriggered,
+          email: leads.email,
+          firstName: leads.firstName,
+          company: leads.company,
+        })
+        .from(campaignRecipients)
+        .leftJoin(leads, eq(campaignRecipients.leadId, leads.id))
+        .where(eq(campaignRecipients.campaignId, campaignId))
+        .limit(100),
+    ]);
+
+    return {
+      ...campaign,
+      template: template ?? null,
+      recipients,
+    };
   }
 
   async create(workspaceId: string, dto: CreateCampaignDto) {
@@ -93,6 +127,11 @@ export class CampaignsController {
     return this.service.findAll(wsId);
   }
 
+  @Get(':id')
+  detail(@WorkspaceId() wsId: string, @Param('id') id: string) {
+    return this.service.findOne(wsId, id);
+  }
+
   @Post()
   create(@WorkspaceId() wsId: string, @Body() body: unknown) {
     return this.service.create(wsId, parseWithZod(CreateCampaignSchema, body));
@@ -111,6 +150,11 @@ export class CampaignsController {
   @Post(':id/resume')
   resume(@WorkspaceId() wsId: string, @Param('id') id: string) {
     return this.service.setStatus(wsId, id, 'running');
+  }
+
+  @Post(':id/cancel')
+  cancel(@WorkspaceId() wsId: string, @Param('id') id: string) {
+    return this.service.setStatus(wsId, id, 'cancelled');
   }
 }
 

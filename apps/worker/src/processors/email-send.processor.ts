@@ -10,6 +10,7 @@ import {
 import {
   buildRfc8058Unsubscribe,
   injectTracking,
+  injectUnsubscribeFooter,
   renderPersonalization,
   resolveSpintax,
 } from '@mailforge/email-engine';
@@ -85,8 +86,20 @@ export function createEmailSendWorker() {
         ? `https://${sender.trackingDomain}`
         : WORKER_ENV.defaultTrackingBaseUrl;
 
-      // 3. Inject open pixel, click redirects & honeypot trap
-      const trackedHtml = injectTracking(renderedBody, {
+      // 3. Generate RFC 8058 One-Click Unsubscribe headers + inject visible bottom unsubscribe button
+      const unsubscribe = buildRfc8058Unsubscribe({
+        trackingBaseUrl,
+        signingSecret: WORKER_ENV.signingSecret,
+        recipientId: recipient.id,
+        campaignId,
+        workspaceId,
+        leadEmail: lead.email,
+      });
+
+      const bodyWithUnsubscribe = injectUnsubscribeFooter(renderedBody, unsubscribe.unsubscribeUrl);
+
+      // 4. Inject open pixel, click redirects & honeypot trap (leaves unsubscribe link untouched)
+      const trackedHtml = injectTracking(bodyWithUnsubscribe, {
         trackingBaseUrl,
         signingSecret: WORKER_ENV.signingSecret,
         recipientId: recipient.id,
@@ -95,16 +108,6 @@ export function createEmailSendWorker() {
         trackOpens: campaign.trackOpens,
         trackClicks: campaign.trackClicks,
         enableHoneypot: campaign.enableHoneypot,
-      });
-
-      // 4. Generate RFC 8058 One-Click Unsubscribe headers
-      const unsubscribe = buildRfc8058Unsubscribe({
-        trackingBaseUrl,
-        signingSecret: WORKER_ENV.signingSecret,
-        recipientId: recipient.id,
-        campaignId,
-        workspaceId,
-        leadEmail: lead.email,
       });
 
       const senderDomain = sender.fromEmail.split('@')[1] ?? 'mailforge.local';

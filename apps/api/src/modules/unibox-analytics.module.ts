@@ -12,10 +12,10 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { campaigns, replies, senderAccounts, trackingEvents } from '@mailforge/db';
+import { campaigns, replies, senderAccounts, templates, trackingEvents } from '@mailforge/db';
 import { createEmailProvider } from '@mailforge/providers';
 import { decryptSecret, type ProviderType } from '@mailforge/shared';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import { InfraService } from '../common/infra.module';
 import { WorkspaceId } from '../common/request.utils';
 
@@ -35,6 +35,7 @@ export class UniboxAnalyticsService {
       senderId?: string;
       category?: string;
       unreadOnly?: boolean;
+      search?: string;
     },
   ) {
     const conditions = [eq(replies.workspaceId, workspaceId)];
@@ -43,6 +44,16 @@ export class UniboxAnalyticsService {
     if (filters.senderId) conditions.push(eq(replies.senderId, filters.senderId));
     if (filters.category) conditions.push(eq(replies.category, filters.category));
     if (filters.unreadOnly) conditions.push(eq(replies.isRead, false));
+    if (filters.search?.trim()) {
+      const pattern = `%${filters.search.trim()}%`;
+      conditions.push(
+        or(
+          ilike(replies.fromEmail, pattern),
+          ilike(replies.subject, pattern),
+          ilike(replies.bodyText, pattern),
+        )!,
+      );
+    }
 
     return this.infra.db
       .select()
@@ -137,6 +148,70 @@ export class UniboxAnalyticsService {
     };
   }
 
+  async getCampaignBreakdown(workspaceId: string) {
+    const rows = await this.infra.db
+      .select({
+        id: campaigns.id,
+        name: campaigns.name,
+        status: campaigns.status,
+        templateId: campaigns.templateId,
+        templateName: templates.name,
+        sentCount: campaigns.sentCount,
+        humanOpenCount: campaigns.humanOpenCount,
+        botOpenCount: campaigns.botOpenCount,
+        humanClickCount: campaigns.humanClickCount,
+        botClickCount: campaigns.botClickCount,
+        replyCount: campaigns.replyCount,
+        bounceCount: campaigns.bounceCount,
+      })
+      .from(campaigns)
+      .leftJoin(templates, eq(campaigns.templateId, templates.id))
+      .where(eq(campaigns.workspaceId, workspaceId))
+      .orderBy(desc(campaigns.createdAt));
+
+    return rows.map((row) => {
+      const sent = row.sentCount || 0;
+      return {
+        ...row,
+        templateName: row.templateName ?? 'Untitled Template',
+        openRate: sent ? Number(((row.humanOpenCount / sent) * 100).toFixed(1)) : 0,
+        clickRate: sent ? Number(((row.humanClickCount / sent) * 100).toFixed(1)) : 0,
+        replyRate: sent ? Number(((row.replyCount / sent) * 100).toFixed(1)) : 0,
+        bounceRate: sent ? Number(((row.bounceCount / sent) * 100).toFixed(1)) : 0,
+        botFiltered: row.botOpenCount + row.botClickCount,
+      };
+    });
+  }
+
+  async getTemplateBreakdown(workspaceId: string) {
+    const rows = await this.infra.db
+      .select({
+        templateId: templates.id,
+        templateName: templates.name,
+        subject: templates.subject,
+        campaignsCount: sql<number>`count(${campaigns.id})::int`,
+        totalSent: sql<number>`coalesce(sum(${campaigns.sentCount}), 0)::int`,
+        humanOpens: sql<number>`coalesce(sum(${campaigns.humanOpenCount}), 0)::int`,
+        humanClicks: sql<number>`coalesce(sum(${campaigns.humanClickCount}), 0)::int`,
+        replies: sql<number>`coalesce(sum(${campaigns.replyCount}), 0)::int`,
+        bounces: sql<number>`coalesce(sum(${campaigns.bounceCount}), 0)::int`,
+      })
+      .from(templates)
+      .leftJoin(campaigns, eq(campaigns.templateId, templates.id))
+      .where(eq(templates.workspaceId, workspaceId))
+      .groupBy(templates.id, templates.name, templates.subject);
+
+    return rows.map((row) => {
+      const sent = row.totalSent || 0;
+      return {
+        ...row,
+        openRate: sent ? Number(((row.humanOpens / sent) * 100).toFixed(1)) : 0,
+        clickRate: sent ? Number(((row.humanClicks / sent) * 100).toFixed(1)) : 0,
+        replyRate: sent ? Number(((row.replies / sent) * 100).toFixed(1)) : 0,
+      };
+    });
+  }
+
   async getBotBreakdown(workspaceId: string) {
     return this.infra.db
       .select({
@@ -162,6 +237,7 @@ export class UniboxController {
     @Query('senderId') senderId?: string,
     @Query('category') category?: string,
     @Query('unreadOnly') unreadOnly?: string,
+    @Query('search') search?: string,
   ) {
     return this.service.listReplies(wsId, {
       campaignId,
@@ -169,6 +245,7 @@ export class UniboxController {
       senderId,
       category,
       unreadOnly: unreadOnly === 'true',
+      search,
     });
   }
 
@@ -198,6 +275,16 @@ export class AnalyticsController {
   @Get('overview')
   overview(@WorkspaceId() wsId: string) {
     return this.service.getOverviewKpis(wsId);
+  }
+
+  @Get('by-campaign')
+  byCampaign(@WorkspaceId() wsId: string) {
+    return this.service.getCampaignBreakdown(wsId);
+  }
+
+  @Get('by-template')
+  byTemplate(@WorkspaceId() wsId: string) {
+    return this.service.getTemplateBreakdown(wsId);
   }
 
   @Get('bot-breakdown')

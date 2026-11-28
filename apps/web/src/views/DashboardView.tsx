@@ -1,126 +1,442 @@
-import React from 'react';
-import { BarChart3, CheckCircle2, Mail, MousePointerClick, ShieldAlert } from 'lucide-react';
-import { Badge, Card } from '../components/ui';
+import React, { useMemo, useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Bot,
+  MailCheck,
+  MessageSquareText,
+  MousePointerClick,
+  ShieldAlert,
+  TrendingUp,
+} from 'lucide-react';
+import {
+  Badge,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Progress,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '../components/ui';
+import { useWorkspace } from '../lib/store';
 
-const KPI_CARDS = [
-  {
-    label: 'Total Sent (30d)',
-    value: '248,410',
-    sub: '99.1% delivered across 14 senders',
-    icon: Mail,
-    tone: 'blue' as const,
-  },
-  {
-    label: 'Verified Human Clicks',
-    value: '6.84%',
-    sub: '16,991 real clicks (bot clicks excluded)',
-    icon: MousePointerClick,
-    tone: 'emerald' as const,
-  },
-  {
-    label: 'Filtered Bot & MPP Hits',
-    value: '41,280',
-    sub: 'Apple MPP + Safe Links + Honeypot caught',
-    icon: ShieldAlert,
-    tone: 'amber' as const,
-  },
-  {
-    label: 'Positive Reply Rate',
-    value: '4.12%',
-    sub: '10,234 total replies in Unibox',
-    icon: CheckCircle2,
-    tone: 'emerald' as const,
-  },
-];
+function pct(part: number, total: number): number {
+  if (!total) return 0;
+  return Number(((part / total) * 100).toFixed(1));
+}
 
 export function DashboardView() {
+  const { campaigns, templates, apiConnected } = useWorkspace();
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string>('all');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('all');
+
+  const templateMap = useMemo(
+    () => new Map(templates.map((t) => [t.id, t])),
+    [templates],
+  );
+
+  const filteredCampaigns = useMemo(() => {
+    return campaigns.filter((c) => {
+      if (selectedCampaignId !== 'all' && c.id !== selectedCampaignId) return false;
+      if (selectedTemplateId !== 'all' && c.templateId !== selectedTemplateId) return false;
+      return true;
+    });
+  }, [campaigns, selectedCampaignId, selectedTemplateId]);
+
+  const totals = useMemo(() => {
+    const sent = filteredCampaigns.reduce((sum, c) => sum + c.sentCount, 0);
+    const humanOpens = filteredCampaigns.reduce((sum, c) => sum + c.humanOpenCount, 0);
+    const botOpens = filteredCampaigns.reduce((sum, c) => sum + c.botOpenCount, 0);
+    const humanClicks = filteredCampaigns.reduce((sum, c) => sum + c.humanClickCount, 0);
+    const botClicks = filteredCampaigns.reduce((sum, c) => sum + c.botClickCount, 0);
+    const replies = filteredCampaigns.reduce((sum, c) => sum + c.replyCount, 0);
+    const bounces = filteredCampaigns.reduce((sum, c) => sum + c.bounceCount, 0);
+    const unsubscribes = filteredCampaigns.reduce((sum, c) => sum + c.unsubscribeCount, 0);
+
+    const botBreakdown = filteredCampaigns.reduce(
+      (acc, c) => ({
+        appleMpp: acc.appleMpp + c.botBreakdown.appleMpp,
+        securityScanners: acc.securityScanners + c.botBreakdown.securityScanners,
+        honeypotTraps: acc.honeypotTraps + c.botBreakdown.honeypotTraps,
+        sub5sBursts: acc.sub5sBursts + c.botBreakdown.sub5sBursts,
+      }),
+      { appleMpp: 0, securityScanners: 0, honeypotTraps: 0, sub5sBursts: 0 },
+    );
+
+    return {
+      sent,
+      humanOpens,
+      botOpens,
+      humanClicks,
+      botClicks,
+      replies,
+      bounces,
+      unsubscribes,
+      openRate: pct(humanOpens, sent),
+      rawOpenRate: pct(humanOpens + botOpens, sent),
+      clickRate: pct(humanClicks, sent),
+      replyRate: pct(replies, sent),
+      bounceRate: pct(bounces, sent),
+      unsubscribeRate: pct(unsubscribes, sent),
+      totalBotFiltered: botOpens + botClicks,
+      botBreakdown,
+    };
+  }, [filteredCampaigns]);
+
+  const templateMetrics = useMemo(() => {
+    return templates
+      .filter((t) => selectedTemplateId === 'all' || t.id === selectedTemplateId)
+      .map((tpl) => {
+        const linked = filteredCampaigns.filter((c) => c.templateId === tpl.id);
+        const sent = linked.reduce((s, c) => s + c.sentCount, 0);
+        const humanOpens = linked.reduce((s, c) => s + c.humanOpenCount, 0);
+        const humanClicks = linked.reduce((s, c) => s + c.humanClickCount, 0);
+        const replies = linked.reduce((s, c) => s + c.replyCount, 0);
+        const bounces = linked.reduce((s, c) => s + c.bounceCount, 0);
+        return {
+          id: tpl.id,
+          name: tpl.name,
+          subject: tpl.subject,
+          campaignsCount: linked.length,
+          sent,
+          humanOpens,
+          openRate: pct(humanOpens, sent),
+          humanClicks,
+          clickRate: pct(humanClicks, sent),
+          replies,
+          replyRate: pct(replies, sent),
+          bounces,
+        };
+      });
+  }, [templates, filteredCampaigns, selectedTemplateId]);
+
+  const botItems = [
+    {
+      label: 'Apple Mail Privacy Protection (MPP)',
+      count: totals.botBreakdown.appleMpp,
+      desc: 'Proxy image prefetches from Apple 17.0.0.0/8 relays',
+    },
+    {
+      label: 'Enterprise Security Link Scanners',
+      count: totals.botBreakdown.securityScanners,
+      desc: 'Microsoft Defender Safe Links, Mimecast, Proofpoint',
+    },
+    {
+      label: 'Invisible Honeypot Trap Hits',
+      count: totals.botBreakdown.honeypotTraps,
+      desc: 'Automated crawlers that clicked hidden /t/hp/ traps',
+    },
+    {
+      label: 'Sub-5s Delivery Bursts',
+      count: totals.botBreakdown.sub5sBursts,
+      desc: 'Clicks/opens firing < 5,000ms after SMTP acceptance',
+    },
+  ];
+  const botMax = Math.max(1, ...botItems.map((b) => b.count));
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          Deliverability &amp; Campaign Analytics
-        </h1>
-        <p className="mt-1 text-sm text-slate-500">
-          Dual-ledger tracking separates verified human engagement from Apple MPP proxies and
-          security link scanners.
-        </p>
+      {/* Header + Filters */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-2xl font-bold tracking-tight text-foreground">Analytics</h1>
+            <Badge variant={apiConnected ? 'success' : 'secondary'}>
+              {apiConnected ? 'Live API' : 'Workspace Live Data'}
+            </Badge>
+          </div>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Verified human engagement across campaigns and templates with 4-stage bot &amp; MPP filtering.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="w-52">
+            <Select value={selectedCampaignId} onValueChange={setSelectedCampaignId}>
+              <SelectTrigger>
+                <SelectValue placeholder="Filter by Campaign" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Campaigns ({campaigns.length})</SelectItem>
+                {campaigns.map((c) => (
+                  <SelectItem key={c.id} value={c.id}>
+                    {c.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="w-52">
+            <Select value={selectedTemplateId} onValueChange={setSelectedTemplateId}>
+              <SelectTrigger>
+                <SelectValue placeholder="Filter by Template" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Templates ({templates.length})</SelectItem>
+                {templates.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    {t.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {KPI_CARDS.map((kpi) => {
-          const Icon = kpi.icon;
-          return (
-            <Card key={kpi.label} className="p-5">
+      {/* Primary KPI Grid */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardDescription className="font-medium">Emails Sent</CardDescription>
+            <MailCheck className="h-4 w-4 text-muted-foreground" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">{totals.sent.toLocaleString()}</div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {totals.bounces} bounced ({totals.bounceRate}%) · {totals.unsubscribes} unsubscribed
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardDescription className="font-medium">Verified Human Open Rate</CardDescription>
+            <TrendingUp className="h-4 w-4 text-emerald-500" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">{totals.openRate}%</div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {totals.humanOpens.toLocaleString()} human opens (raw w/ bots: {totals.rawOpenRate}%)
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardDescription className="font-medium">Verified Human Click Rate</CardDescription>
+            <MousePointerClick className="h-4 w-4 text-blue-500" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">{totals.clickRate}%</div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {totals.humanClicks.toLocaleString()} human clicks · {totals.botClicks} scanner clicks filtered
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardDescription className="font-medium">Reply Rate</CardDescription>
+            <MessageSquareText className="h-4 w-4 text-primary" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">{totals.replyRate}%</div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {totals.replies.toLocaleString()} total replies across {filteredCampaigns.length} campaigns
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Detailed Breakdown Tabs */}
+      <Tabs defaultValue="campaigns" className="space-y-4">
+        <TabsList>
+          <TabsTrigger value="campaigns">
+            <BarChart3 className="h-3.5 w-3.5" /> By Campaign
+          </TabsTrigger>
+          <TabsTrigger value="templates">
+            <Activity className="h-3.5 w-3.5" /> By Template
+          </TabsTrigger>
+          <TabsTrigger value="bots">
+            <Bot className="h-3.5 w-3.5" /> Bot &amp; MPP Defense ({totals.totalBotFiltered})
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="campaigns">
+          <Card>
+            <CardHeader>
+              <CardTitle>Campaign Performance</CardTitle>
+              <CardDescription>
+                Side-by-side verified open, click, reply, and bot-filtered metrics for every campaign.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Campaign</TableHead>
+                    <TableHead>Template</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Sent</TableHead>
+                    <TableHead className="text-right">Human Open %</TableHead>
+                    <TableHead className="text-right">Human Click %</TableHead>
+                    <TableHead className="text-right">Reply %</TableHead>
+                    <TableHead className="text-right">Bots Filtered</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredCampaigns.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">
+                        No campaigns match the selected filters.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    filteredCampaigns.map((c) => {
+                      const tpl = templateMap.get(c.templateId);
+                      const openPct = pct(c.humanOpenCount, c.sentCount);
+                      const clickPct = pct(c.humanClickCount, c.sentCount);
+                      const replyPct = pct(c.replyCount, c.sentCount);
+                      return (
+                        <TableRow key={c.id}>
+                          <TableCell className="font-medium">{c.name}</TableCell>
+                          <TableCell className="text-muted-foreground">
+                            {tpl?.name ?? 'Untitled Template'}
+                          </TableCell>
+                          <TableCell>
+                            <Badge
+                              variant={
+                                c.status === 'running'
+                                  ? 'success'
+                                  : c.status === 'paused'
+                                    ? 'warning'
+                                    : c.status === 'cancelled'
+                                      ? 'destructive'
+                                      : 'secondary'
+                              }
+                            >
+                              {c.status}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="text-right font-medium">
+                            {c.sentCount.toLocaleString()}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                              {openPct}%
+                            </span>{' '}
+                            <span className="text-xs text-muted-foreground">({c.humanOpenCount})</span>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <span className="font-semibold text-blue-600 dark:text-blue-400">
+                              {clickPct}%
+                            </span>{' '}
+                            <span className="text-xs text-muted-foreground">({c.humanClickCount})</span>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <span className="font-semibold text-primary">{replyPct}%</span>{' '}
+                            <span className="text-xs text-muted-foreground">({c.replyCount})</span>
+                          </TableCell>
+                          <TableCell className="text-right text-muted-foreground">
+                            {c.botOpenCount + c.botClickCount}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="templates">
+          <Card>
+            <CardHeader>
+              <CardTitle>Template Performance</CardTitle>
+              <CardDescription>
+                Aggregated delivery, open, click, and reply conversion rates grouped by email template.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Template Name</TableHead>
+                    <TableHead>Subject Line</TableHead>
+                    <TableHead className="text-right">Campaigns</TableHead>
+                    <TableHead className="text-right">Sent</TableHead>
+                    <TableHead className="text-right">Open Rate</TableHead>
+                    <TableHead className="text-right">Click Rate</TableHead>
+                    <TableHead className="text-right">Reply Rate</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {templateMetrics.map((t) => (
+                    <TableRow key={t.id}>
+                      <TableCell className="font-medium">{t.name}</TableCell>
+                      <TableCell className="max-w-[260px] truncate text-muted-foreground">
+                        {t.subject}
+                      </TableCell>
+                      <TableCell className="text-right">{t.campaignsCount}</TableCell>
+                      <TableCell className="text-right font-medium">{t.sent.toLocaleString()}</TableCell>
+                      <TableCell className="text-right font-semibold text-emerald-600 dark:text-emerald-400">
+                        {t.openRate}%
+                      </TableCell>
+                      <TableCell className="text-right font-semibold text-blue-600 dark:text-blue-400">
+                        {t.clickRate}%
+                      </TableCell>
+                      <TableCell className="text-right font-semibold text-primary">
+                        {t.replyRate}%
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="bots">
+          <Card>
+            <CardHeader>
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-500">{kpi.label}</span>
-                <Icon className="h-4 w-4 text-slate-400" />
-              </div>
-              <div className="mt-2 text-2xl font-bold tracking-tight text-slate-900">
-                {kpi.value}
-              </div>
-              <p className="mt-1 text-xs text-slate-500">{kpi.sub}</p>
-            </Card>
-          );
-        })}
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card className="p-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">Bot &amp; Fake-Click Defense Log</h2>
-            <Badge tone="emerald">4-Stage Pipeline Active</Badge>
-          </div>
-          <div className="mt-4 space-y-3 text-sm">
-            {[
-              { gate: 'Honeypot Invisible Link Trap', blocked: '14,820', pct: 36 },
-              { gate: 'Sub-5-Second Delivery Burst Filter', blocked: '11,140', pct: 27 },
-              { gate: 'Apple MPP & Gmail Image Proxy', blocked: '12,090', pct: 29 },
-              { gate: 'Microsoft Safe Links / Mimecast UA', blocked: '3,230', pct: 8 },
-            ].map((row) => (
-              <div key={row.gate}>
-                <div className="flex justify-between text-xs">
-                  <span className="font-medium text-slate-700">{row.gate}</span>
-                  <span className="font-mono text-slate-500">
-                    {row.blocked} ({row.pct}%)
-                  </span>
+                <div>
+                  <CardTitle className="flex items-center gap-2">
+                    <ShieldAlert className="h-4 w-4 text-amber-500" />
+                    4-Stage Bot &amp; Proxy Classification Breakdown
+                  </CardTitle>
+                  <CardDescription className="mt-1">
+                    {totals.totalBotFiltered} automated events intercepted and separated from human metrics.
+                  </CardDescription>
                 </div>
-                <div className="mt-1.5 h-2 w-full rounded-full bg-slate-100">
-                  <div
-                    className="h-2 rounded-full bg-blue-600"
-                    style={{ width: `${row.pct}%` }}
-                  />
-                </div>
+                <Badge variant="warning">{totals.totalBotFiltered} Filtered</Badge>
               </div>
-            ))}
-          </div>
-        </Card>
-
-        <Card className="p-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">BullMQ Background Worker Health</h2>
-            <Badge tone="blue">Redis AOF + No-Eviction</Badge>
-          </div>
-          <div className="mt-4 divide-y divide-slate-100 text-sm">
-            {[
-              { queue: 'email-send', active: 18, waiting: 1420, failed: 0 },
-              { queue: 'campaign-dispatch', active: 1, waiting: 0, failed: 0 },
-              { queue: 'csv-import (5k batch)', active: 0, waiting: 0, failed: 0 },
-              { queue: 'reply-sync (Gmail/Graph/IMAP)', active: 3, waiting: 12, failed: 0 },
-            ].map((q) => (
-              <div key={q.queue} className="flex items-center justify-between py-2.5">
-                <div className="flex items-center gap-2">
-                  <BarChart3 className="h-4 w-4 text-slate-400" />
-                  <span className="font-mono text-xs text-slate-800">{q.queue}</span>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              {botItems.map((item) => (
+                <div key={item.label} className="space-y-1.5">
+                  <div className="flex items-center justify-between text-sm">
+                    <div>
+                      <span className="font-medium text-foreground">{item.label}</span>
+                      <span className="ml-2 text-xs text-muted-foreground">{item.desc}</span>
+                    </div>
+                    <span className="font-semibold tabular-nums text-foreground">{item.count}</span>
+                  </div>
+                  <Progress value={Math.round((item.count / botMax) * 100)} />
                 </div>
-                <div className="flex gap-2 text-xs">
-                  <Badge tone="blue">{q.active} active</Badge>
-                  <Badge tone="slate">{q.waiting} queued</Badge>
-                </div>
-              </div>
-            ))}
-          </div>
-        </Card>
-      </div>
+              ))}
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }
