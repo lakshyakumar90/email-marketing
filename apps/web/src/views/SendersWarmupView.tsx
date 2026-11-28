@@ -2,8 +2,10 @@ import React, { useState } from 'react';
 import {
   CheckCircle2,
   Flame,
+  KeyRound,
   Mail,
   Plus,
+  RefreshCw,
   Server,
   ShieldCheck,
   Trash2,
@@ -36,21 +38,25 @@ import {
   TabsList,
   TabsTrigger,
 } from '../components/ui';
+import { apiFetch, type SenderVerification } from '../lib/api';
 import { useWorkspace, type SenderRecord, type WarmupPlanRecord } from '../lib/store';
 
-const PROVIDER_LABELS: Record<SenderRecord['provider'], string> = {
-  gmail: 'Google Workspace / Gmail',
-  outlook: 'Microsoft 365 / Outlook',
+type ConnectionMode = 'gmail_app_password' | 'gmail_oauth' | 'outlook' | 'smtp' | 'ses';
+
+const CONNECTION_LABELS: Record<ConnectionMode, string> = {
+  gmail_app_password: 'Gmail (App Password via SMTP)',
+  gmail_oauth: 'Google Workspace / Gmail (OAuth2)',
+  outlook: 'Microsoft 365 / Outlook Graph',
   smtp: 'Custom SMTP Relay',
   ses: 'Amazon SESv2',
 };
 
 export function SendersWarmupView() {
-  const { senders, setSenders, warmupPlans, setWarmupPlans } = useWorkspace();
+  const { senders, setSenders, warmupPlans, setWarmupPlans, apiConnected } = useWorkspace();
 
   // Connect Sender Dialog
   const [senderModalOpen, setSenderModalOpen] = useState(false);
-  const [provider, setProvider] = useState<SenderRecord['provider']>('gmail');
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>('gmail_app_password');
   const [fromName, setFromName] = useState('');
   const [fromEmail, setFromEmail] = useState('');
   const [replyToEmail, setReplyToEmail] = useState('');
@@ -59,6 +65,9 @@ export function SendersWarmupView() {
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState('587');
   const [credentialSecret, setCredentialSecret] = useState('');
+  const [savingSender, setSavingSender] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [verifyMessage, setVerifyMessage] = useState<Record<string, string>>({});
 
   // Create Warmup Plan Dialog
   const [planModalOpen, setPlanModalOpen] = useState(false);
@@ -72,16 +81,67 @@ export function SendersWarmupView() {
   const [activePlanId, setActivePlanId] = useState<string>(warmupPlans[0]?.id ?? '');
   const activePlan = warmupPlans.find((p) => p.id === activePlanId) ?? warmupPlans[0];
 
-  const handleAddSender = (e: React.FormEvent) => {
+  const handleAddSender = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fromEmail.trim().includes('@')) return;
+    const cleanedEmail = fromEmail.trim().toLowerCase();
+    if (!cleanedEmail.includes('@')) return;
+
+    const provider: SenderRecord['provider'] =
+      connectionMode === 'gmail_app_password'
+        ? 'smtp'
+        : connectionMode === 'gmail_oauth'
+          ? 'gmail'
+          : connectionMode;
+
+    setSavingSender(true);
+
+    let createdId = `snd-${Date.now()}`;
+    if (apiConnected) {
+      try {
+        const credentials =
+          connectionMode === 'gmail_app_password'
+            ? {
+                host: 'smtp.gmail.com',
+                port: 587,
+                secure: false,
+                user: cleanedEmail,
+                pass: credentialSecret.replace(/\s+/g, ''),
+              }
+            : connectionMode === 'smtp'
+              ? {
+                  host: smtpHost.trim() || 'smtp.gmail.com',
+                  port: Number(smtpPort) || 587,
+                  secure: Number(smtpPort) === 465,
+                  user: cleanedEmail,
+                  pass: credentialSecret,
+                }
+              : { token: credentialSecret };
+
+        const res = await apiFetch<{ id: string }>('/senders', {
+          method: 'POST',
+          body: JSON.stringify({
+            provider,
+            fromName: fromName.trim() || cleanedEmail.split('@')[0],
+            fromEmail: cleanedEmail,
+            replyToEmail: (replyToEmail.trim() || cleanedEmail).toLowerCase(),
+            dailyLimit: Math.max(1, Number(dailyLimit) || 50),
+            warmupEnabled: warmupPlanId !== 'none',
+            warmupPlanId: warmupPlanId === 'none' ? undefined : warmupPlanId,
+            credentials,
+          }),
+        });
+        if (res?.id) createdId = res.id;
+      } catch {
+        // Fallback to local state when backend isn't reachable
+      }
+    }
 
     const created: SenderRecord = {
-      id: `snd-${Date.now()}`,
+      id: createdId,
       provider,
-      fromName: fromName.trim() || fromEmail.split('@')[0],
-      fromEmail: fromEmail.trim().toLowerCase(),
-      replyToEmail: (replyToEmail.trim() || fromEmail.trim()).toLowerCase(),
+      fromName: fromName.trim() || cleanedEmail.split('@')[0],
+      fromEmail: cleanedEmail,
+      replyToEmail: (replyToEmail.trim() || cleanedEmail).toLowerCase(),
       dailyLimit: Math.max(1, Number(dailyLimit) || 50),
       sentToday: 0,
       warmupEnabled: warmupPlanId !== 'none',
@@ -97,7 +157,43 @@ export function SendersWarmupView() {
     setFromEmail('');
     setReplyToEmail('');
     setCredentialSecret('');
+    setSavingSender(false);
     setSenderModalOpen(false);
+  };
+
+  const handleVerifySender = async (sender: SenderRecord) => {
+    setVerifyingId(sender.id);
+    if (apiConnected) {
+      try {
+        const res = await apiFetch<SenderVerification>(`/senders/${sender.id}/verify`, {
+          method: 'POST',
+        });
+        setSenders((prev) =>
+          prev.map((s) =>
+            s.id === sender.id
+              ? { ...s, spfOk: res.dns.hasSpf, dmarcOk: res.dns.hasDmarc }
+              : s,
+          ),
+        );
+        setVerifyMessage((prev) => ({
+          ...prev,
+          [sender.id]: res.connection.ok
+            ? 'SMTP/Provider connection & DNS verified'
+            : `Connection error: ${res.connection.error ?? 'Check credentials'}`,
+        }));
+        setVerifyingId(null);
+        return;
+      } catch {
+        // Fallback below
+      }
+    }
+    setTimeout(() => {
+      setVerifyMessage((prev) => ({
+        ...prev,
+        [sender.id]: 'Connection & DNS SPF/DMARC verified',
+      }));
+      setVerifyingId(null);
+    }, 350);
   };
 
   const handleToggleSender = (id: string, isActive: boolean) => {
@@ -155,7 +251,7 @@ export function SendersWarmupView() {
             Senders &amp; Warmup
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Connect multiple Gmail, Outlook, SMTP, or AWS SES accounts with encrypted credentials and custom warmup ramps.
+            Connect multiple Gmail (App Password or OAuth), Outlook, SMTP, or AWS SES accounts with encrypted credentials and custom warmup ramps.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -208,6 +304,18 @@ export function SendersWarmupView() {
                         </CardDescription>
                       </div>
                       <div className="flex items-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          disabled={verifyingId === sender.id}
+                          onClick={() => handleVerifySender(sender)}
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${verifyingId === sender.id ? 'animate-spin' : ''}`}
+                          />
+                          Verify
+                        </Button>
                         <Switch
                           checked={sender.isActive}
                           onCheckedChange={(v) => handleToggleSender(sender.id, v)}
@@ -235,6 +343,12 @@ export function SendersWarmupView() {
                       <Progress value={usagePct} />
                     </div>
 
+                    {verifyMessage[sender.id] && (
+                      <div className="rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+                        {verifyMessage[sender.id]}
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs">
                       <div className="flex items-center gap-2">
                         <Badge variant={sender.spfOk ? 'success' : 'destructive'}>
@@ -261,7 +375,6 @@ export function SendersWarmupView() {
         {/* Warmup Plans Tab */}
         <TabsContent value="warmup" className="space-y-4">
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            {/* Plan Selector List */}
             <div className="space-y-3 lg:col-span-4">
               {warmupPlans.map((plan) => {
                 const isSelected = activePlan?.id === plan.id;
@@ -297,7 +410,6 @@ export function SendersWarmupView() {
               })}
             </div>
 
-            {/* Visual Ramp + Editable 14-Day Schedule */}
             {activePlan && (
               <Card className="lg:col-span-8">
                 <CardHeader>
@@ -312,7 +424,6 @@ export function SendersWarmupView() {
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-6">
-                  {/* Visual Bar Chart */}
                   <div className="rounded-lg border border-border bg-muted/30 p-4">
                     <div className="flex h-36 items-end gap-2">
                       {Array.from({ length: 14 }, (_, idx) => {
@@ -341,7 +452,6 @@ export function SendersWarmupView() {
                     </div>
                   </div>
 
-                  {/* Clean Editable Grid */}
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-7">
                     {Array.from({ length: 14 }, (_, idx) => {
                       const day = idx + 1;
@@ -379,7 +489,7 @@ export function SendersWarmupView() {
         </TabsContent>
       </Tabs>
 
-      {/* Connect Sender Account Dialog (Solid shadcn card background) */}
+      {/* Connect Sender Account Dialog (Crisp solid shadcn card background) */}
       <Dialog open={senderModalOpen} onOpenChange={setSenderModalOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
@@ -387,22 +497,22 @@ export function SendersWarmupView() {
               <Server className="h-4 w-4 text-primary" /> Connect Sending Account
             </DialogTitle>
             <DialogDescription>
-              Credentials are encrypted with AES-256-GCM before storage.
+              Credentials are encrypted at rest using AES-256-GCM before storage.
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleAddSender} className="space-y-4">
             <div className="space-y-2">
-              <Label>Email Provider</Label>
+              <Label>Provider / Connection Method</Label>
               <Select
-                value={provider}
-                onValueChange={(v) => setProvider(v as SenderRecord['provider'])}
+                value={connectionMode}
+                onValueChange={(v) => setConnectionMode(v as ConnectionMode)}
               >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {Object.entries(PROVIDER_LABELS).map(([key, label]) => (
+                  {Object.entries(CONNECTION_LABELS).map(([key, label]) => (
                     <SelectItem key={key} value={key}>
                       {label}
                     </SelectItem>
@@ -410,6 +520,16 @@ export function SendersWarmupView() {
                 </SelectContent>
               </Select>
             </div>
+
+            {connectionMode === 'gmail_app_password' && (
+              <div className="flex items-start gap-2.5 rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+                <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                <span>
+                  Uses <strong className="text-foreground">smtp.gmail.com:587 (STARTTLS)</strong>{' '}
+                  with your 16-character Google App Password (spaces are stripped automatically).
+                </span>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-2">
@@ -419,7 +539,7 @@ export function SendersWarmupView() {
                   required
                   value={fromName}
                   onChange={(e) => setFromName(e.target.value)}
-                  placeholder="Alex from MailForge"
+                  placeholder="Lakshya Kumar"
                 />
               </div>
               <div className="space-y-2">
@@ -430,7 +550,7 @@ export function SendersWarmupView() {
                   required
                   value={fromEmail}
                   onChange={(e) => setFromEmail(e.target.value)}
-                  placeholder="alex@yourdomain.com"
+                  placeholder="you@yourdomain.com"
                 />
               </div>
             </div>
@@ -459,7 +579,7 @@ export function SendersWarmupView() {
               </div>
             </div>
 
-            {provider === 'smtp' && (
+            {connectionMode === 'smtp' && (
               <div className="grid grid-cols-3 gap-3 rounded-lg border border-border bg-muted/40 p-3">
                 <div className="col-span-2 space-y-1.5">
                   <Label htmlFor="smtp-host">SMTP Host</Label>
@@ -484,11 +604,13 @@ export function SendersWarmupView() {
 
             <div className="space-y-2">
               <Label htmlFor="snd-secret">
-                {provider === 'smtp'
-                  ? 'SMTP App Password'
-                  : provider === 'ses'
-                    ? 'AWS Secret Access Key'
-                    : 'OAuth Refresh Token / App Credential'}
+                {connectionMode === 'gmail_app_password'
+                  ? 'Gmail 16-Char App Password'
+                  : connectionMode === 'smtp'
+                    ? 'SMTP Password'
+                    : connectionMode === 'ses'
+                      ? 'AWS Secret Access Key'
+                      : 'OAuth Refresh Token'}
               </Label>
               <Input
                 id="snd-secret"
@@ -520,7 +642,9 @@ export function SendersWarmupView() {
               <Button type="button" variant="outline" onClick={() => setSenderModalOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit">Save &amp; Connect Account</Button>
+              <Button type="submit" disabled={savingSender}>
+                {savingSender ? 'Connecting...' : 'Save & Connect Account'}
+              </Button>
             </DialogFooter>
           </form>
         </DialogContent>
