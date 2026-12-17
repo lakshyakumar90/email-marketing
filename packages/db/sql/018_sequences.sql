@@ -1,0 +1,10 @@
+BEGIN;
+ALTER TABLE campaign_messages ADD COLUMN IF NOT EXISTS required_open boolean;
+UPDATE campaign_messages m SET required_open=opened_only FROM campaigns c WHERE m.campaign_id=c.id AND c.follow_parent IS NOT NULL AND required_open IS NULL;
+ALTER TABLE campaign_messages ADD COLUMN IF NOT EXISTS remaining jsonb NOT NULL DEFAULT '[]';
+CREATE TABLE IF NOT EXISTS ses_events(event_key text PRIMARY KEY, created_at timestamptz DEFAULT now());
+CREATE INDEX IF NOT EXISTS mf_ses_lookup ON campaign_recipients(provider_message_id) WHERE provider_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mf_sent ON campaign_recipients(sent_at,campaign_id) WHERE sent_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mf_reply_scope ON replies(workspace_id,lead_id);
+CREATE INDEX IF NOT EXISTS mf_events_scope ON tracking_events(workspace_id,created_at,recipient_id);
+COMMIT;

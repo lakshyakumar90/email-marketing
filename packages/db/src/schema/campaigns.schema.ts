@@ -1,4 +1,6 @@
+import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -53,6 +55,9 @@ export const senderAccounts = pgTable(
     warmupDay: integer('warmup_day').notNull().default(1),
     healthScore: integer('health_score').notNull().default(100),
     isActive: boolean('is_active').notNull().default(true),
+    physicalMailboxKey: text('physical_mailbox_key'),
+    cooldownUntil: timestamp('cooldown_until', { withTimezone: true }),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -86,21 +91,28 @@ export const campaigns = pgTable(
   'campaigns',
   {
     id: uuid('id').defaultRandom().primaryKey(),
+    ownerId: uuid('owner_id'),
+    followStopped: boolean('follow_stopped').notNull().default(false),
+    followParent: uuid('follow_parent'),
+    nextReconcileAt: timestamp('next_reconcile_at', { withTimezone: true }),
+    dispatchCompletedAt: timestamp('dispatch_completed_at', { withTimezone: true }),
     workspaceId: uuid('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
     templateId: uuid('template_id')
-      .notNull()
       .references(() => templates.id, { onDelete: 'restrict' }),
     targetAllLeads: boolean('target_all_leads').notNull().default(false),
+    lastSubmissionAt: timestamp('last_submission_at', { withTimezone: true }),
+    audienceMode: text('audience_mode').notNull().default('snapshot'),
+    lastEnrolledEventSeq: bigint('last_enrolled_event_seq', { mode: 'number' }).notNull().default(0),
     listIds: jsonb('list_ids').$type<string[]>().notNull().default([]),
     senderIds: jsonb('sender_ids').$type<string[]>().notNull().default([]),
     status: text('status').notNull().default('draft'),
     trackOpens: boolean('track_opens').notNull().default(true),
     trackClicks: boolean('track_clicks').notNull().default(true),
     enableHoneypot: boolean('enable_honeypot').notNull().default(true),
-    minDelaySeconds: integer('min_delay_seconds').notNull().default(30),
+    minDelaySeconds: integer('min_delay_seconds').notNull().default(5),
     totalRecipients: integer('total_recipients').notNull().default(0),
     sentCount: integer('sent_count').notNull().default(0),
     humanOpenCount: integer('human_open_count').notNull().default(0),
@@ -162,6 +174,10 @@ export const campaignRecipients = pgTable(
     status: text('status').notNull().default('queued'),
     honeypotTriggered: boolean('honeypot_triggered').notNull().default(false),
     errorMessage: text('error_message'),
+    smtpRetryCount: integer('smtp_retry_count').notNull().default(0),
+    scheduledSendAt: timestamp('scheduled_send_at', { withTimezone: true }),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+    waitReason: text('wait_reason'),
     sentAt: timestamp('sent_at', { withTimezone: true }),
     deliveredAt: timestamp('delivered_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -171,6 +187,8 @@ export const campaignRecipients = pgTable(
       t.campaignId,
       t.leadId,
     ),
+    leadSentIdx: index('campaign_recipients_lead_sent_idx')
+      .on(t.leadId, t.sentAt.desc(), t.id.desc()).where(sql`${t.sentAt} IS NOT NULL`),
     messageIdIdx: index('campaign_recipients_message_id_idx').on(t.messageIdHeader),
     statusIdx: index('campaign_recipients_status_idx').on(t.campaignId, t.status),
   }),

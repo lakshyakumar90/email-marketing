@@ -34,6 +34,7 @@ export function createEmailProvider(
 
 export interface DnsDeliverabilityCheck {
   domain: string;
+  dkimSelectors: string[];
   hasSpf: boolean;
   hasDmarc: boolean;
   spfRecord: string | null;
@@ -63,7 +64,16 @@ export async function checkDomainDeliverabilityDns(domain: string): Promise<DnsD
     dmarcRecord = null;
   }
 
+  const selectors=(process.env.DKIM_SELECTORS??'default,google,selector1,selector2').split(',')
+    .map(s=>s.trim()).filter(s=>/^[a-z0-9_-]{1,63}$/i.test(s)).slice(0,8);
+  const found=await Promise.all(selectors.map(async selector=>{
+    try{
+      const records=await resolveTxt(selector+'._domainkey.'+domain);
+      return records.some(chunks=>/(?:^|;)\s*p\s*=\s*[a-z0-9+/]+/i.test(chunks.join('')))?selector:null;
+    }catch{return null;}
+  }));
   return {
+    dkimSelectors:found.filter((s):s is string=>s!==null),
     domain,
     hasSpf: Boolean(spfRecord),
     hasDmarc: Boolean(dmarcRecord),

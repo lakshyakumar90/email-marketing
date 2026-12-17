@@ -4,17 +4,18 @@ import { renderPersonalization, type LeadTemplateContext } from '@mailforge/emai
 import { CreateTemplateSchema, type CreateTemplateDto } from '@mailforge/shared';
 import { and, desc, eq } from 'drizzle-orm';
 import { InfraService } from '../common/infra.module';
-import { parseWithZod, WorkspaceId } from '../common/request.utils';
+import { executiveGrant } from '@mailforge/db';
+import { parseWithZod, WorkspaceId, WorkspaceMemberParam, type WorkspaceMember } from '../common/request.utils';
 
 @Injectable()
 export class TemplatesService {
   constructor(private readonly infra: InfraService) {}
 
-  findAll(workspaceId: string) {
+  findAll(workspaceId: string, ownerId?: string) {
     return this.infra.db
       .select()
       .from(templates)
-      .where(eq(templates.workspaceId, workspaceId))
+      .where(and(eq(templates.workspaceId, workspaceId), ownerId ? executiveGrant(workspaceId, ownerId, 'template', templates.id) : undefined))
       .orderBy(desc(templates.updatedAt));
   }
 
@@ -72,8 +73,8 @@ export class TemplatesController {
   constructor(private readonly service: TemplatesService) {}
 
   @Get()
-  list(@WorkspaceId() wsId: string) {
-    return this.service.findAll(wsId);
+  list(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return this.service.findAll(member.workspaceId, member.selectedExecutiveId);
   }
 
   @Post()

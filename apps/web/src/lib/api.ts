@@ -1,12 +1,17 @@
 const API_BASE = '/api/v1';
-const DEFAULT_WS = '00000000-0000-0000-0000-000000000001';
+
+// Keep each tab independent. Changing the selection reloads all cached workspace data.
+export const viewUser = new URLSearchParams(window.location.search).get('viewUser') || '';
+export function scopedPath(path: string) {
+  if (!viewUser || !/^\/(?:leads|lists|campaigns|templates|senders|analytics|unibox)(?:[/?]|$)/.test(path)) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'viewUser=' + encodeURIComponent(viewUser);
+}
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${API_BASE}${scopedPath(path)}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
-      'x-workspace-id': DEFAULT_WS,
       ...(init?.headers ?? {}),
     },
   });

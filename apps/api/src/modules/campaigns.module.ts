@@ -1,3 +1,4 @@
+import { Query } from "@nestjs/common";
 import {
   BadRequestException,
   Body,
@@ -11,39 +12,62 @@ import {
   Patch,
   Post,
 } from '@nestjs/common';
-import { campaignRecipients, campaigns, leads, senderAccounts, suppressionEntries, templates } from '@mailforge/db';
-import { CreateCampaignSchema, type CreateCampaignDto } from '@mailforge/shared';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { campaignRecipients, campaigns, contactEnrollmentEvents, contactIdentities, executiveGrant, leads, lists, senderAccounts, suppressionEntries, templates, users } from '@mailforge/db';
+import { CreateCampaignSchema, normalizeEmailAddress, type CreateCampaignDto } from '@mailforge/shared';
+import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { InfraService } from '../common/infra.module';
-import { parseWithZod, WorkspaceId } from '../common/request.utils';
+import { parseWithZod, WorkspaceMemberParam, type WorkspaceMember } from '../common/request.utils';
 
 @Injectable()
 export class CampaignsService {
   constructor(private readonly infra: InfraService) {}
 
-  async findAll(workspaceId: string) {
+  async opened(workspaceId:string, ownerId?:string, cursor?:string) {
+    return (await this.infra.pool.query(`
+      SELECT r.id,l.email,c.name AS campaign, max(t.created_at) AS opened
+      FROM campaign_recipients r JOIN campaigns c ON c.id=r.campaign_id
+      JOIN leads l ON l.id=r.lead_id AND l.workspace_id=c.workspace_id
+      JOIN tracking_events t ON t.recipient_id=r.id AND t.campaign_id=c.id
+      WHERE c.workspace_id=$1 AND ($2::uuid IS NULL OR (c.owner_id=$2 AND l.owner_id=$2))
+        AND ($3::uuid IS NULL OR r.id>$3) AND l.status='active'
+        AND t.event_type='open' AND t.classification='human'
+        AND r.sent_at IS NOT NULL AND r.status IN ('sent','delivered','opened','clicked')
+        AND NOT EXISTS (SELECT 1 FROM replies p WHERE p.workspace_id=c.workspace_id AND p.lead_id=l.id)
+        AND NOT EXISTS (SELECT 1 FROM suppression_entries s WHERE s.workspace_id=c.workspace_id AND s.pattern IN (lower(l.email),'@'||split_part(lower(l.email),'@',2)))
+      GROUP BY r.id,l.email,c.name ORDER BY r.id LIMIT 100
+    `,[workspaceId,ownerId ?? null,cursor ?? null])).rows;
+  }
+
+  async findAll(workspaceId: string, ownerId?: string) {
     const rows = await this.infra.db
       .select()
       .from(campaigns)
-      .where(eq(campaigns.workspaceId, workspaceId))
+      .where(and(eq(campaigns.workspaceId, workspaceId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined))
       .orderBy(desc(campaigns.createdAt));
-    return Promise.all(rows.map(row => this.findOne(workspaceId, row.id)));
+    const results=[];
+    for(let i=0;i<rows.length;i+=8){
+      results.push(...await Promise.all(rows.slice(i,i+8).map(row=>this.findOne(workspaceId,row.id,ownerId))));
+    }
+    return results;
   }
 
-  async findOne(workspaceId: string, campaignId: string) {
+  async findOne(workspaceId: string, campaignId: string, ownerId?: string) {
     const [campaign] = await this.infra.db
       .select()
       .from(campaigns)
-      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)));
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
     if (!campaign) throw new NotFoundException('Campaign not found');
 
     const [[template], recipients] = await Promise.all([
-      this.infra.db.select().from(templates).where(eq(templates.id, campaign.templateId)),
+      campaign.templateId === null ? [] : this.infra.db.select().from(templates).where(and(eq(templates.id, campaign.templateId), eq(templates.workspaceId, workspaceId), ownerId ? executiveGrant(workspaceId, ownerId, 'template', templates.id) : undefined)),
       this.infra.db
         .select({
           id: campaignRecipients.id,
           leadId: campaignRecipients.leadId,
           status: campaignRecipients.status,
+          nextAttemptAt: campaignRecipients.nextAttemptAt,
+          waitReason: campaignRecipients.waitReason,
           sentAt: campaignRecipients.sentAt,
           deliveredAt: campaignRecipients.deliveredAt,
           honeypotTriggered: campaignRecipients.honeypotTriggered,
@@ -53,41 +77,121 @@ export class CampaignsService {
           company: leads.company,
         })
         .from(campaignRecipients)
-        .leftJoin(leads, eq(campaignRecipients.leadId, leads.id))
-        .leftJoin(senderAccounts, eq(campaignRecipients.senderId, senderAccounts.id))
-        .where(eq(campaignRecipients.campaignId, campaignId))
+        .leftJoin(leads, and(eq(campaignRecipients.leadId, leads.id), eq(leads.workspaceId, workspaceId)))
+        .leftJoin(senderAccounts, and(eq(campaignRecipients.senderId, senderAccounts.id), eq(senderAccounts.workspaceId, workspaceId)))
+        .where(and(eq(campaignRecipients.campaignId, campaignId),
+          ownerId ? and(eq(leads.ownerId, ownerId), ne(leads.status, 'qualified')) : undefined))
         .limit(100),
     ]);
 
     const metrics = await this.infra.pool.query(`SELECT count(DISTINCT recipient_id) FILTER (WHERE event_type='open' AND classification='human')::int AS opens, count(DISTINCT recipient_id) FILTER (WHERE event_type='click' AND classification='human')::int AS clicks FROM tracking_events WHERE campaign_id=$1`, [campaignId]);
+    const { rows: [queueState] } = await this.infra.pool.query(`
+      SELECT count(*) FILTER (WHERE status = 'queued')::integer AS pending,
+        count(*) FILTER (WHERE status = 'skipped')::integer AS skipped,
+        count(*) FILTER (WHERE status IN ('failed', 'needs_review'))::integer AS failed,
+        count(*) FILTER (WHERE status = 'queued' AND wait_reason = 'mailbox_quota')::integer AS quota_waiting,
+        count(*) FILTER (WHERE status = 'queued' AND wait_reason IN ('sender_unavailable', 'template_unavailable'))::integer AS blocked,
+        min(next_attempt_at) FILTER (WHERE status = 'queued' AND wait_reason = 'mailbox_quota') AS next_send_at
+      FROM campaign_recipients WHERE campaign_id = $1
+    `, [campaignId]);
+    const counts=await this.infra.pool.query(`SELECT recipient_id,
+      count(*) FILTER (WHERE event_type='open' AND classification='human')::int AS "openCount",
+      count(*) FILTER (WHERE event_type='click' AND classification='human')::int AS "clickCount",
+      count(*) FILTER (WHERE classification<>'human')::int AS "filteredCount"
+      FROM tracking_events WHERE workspace_id=$1 AND campaign_id=$2 AND recipient_id=ANY($3::uuid[])
+      GROUP BY recipient_id`,[workspaceId,campaignId,recipients.map(r=>r.id)]);
+    const byRecipient=new Map(counts.rows.map(r=>[r.recipient_id,r]));
+    const status = campaign.status === 'running' && queueState.pending > 0
+      ? queueState.blocked > 0 ? 'needs_attention'
+        : queueState.quota_waiting > 0 ? 'waiting_for_quota' : campaign.status
+      : campaign.status;
     return {
       ...campaign,
+      status,
+      pendingCount: queueState.pending,
+      skippedCount: queueState.skipped,
+      failedCount: queueState.failed,
+      nextSendAt: queueState.next_send_at,
       totalHumanOpenCount: campaign.humanOpenCount,
       totalHumanClickCount: campaign.humanClickCount,
       humanOpenCount: metrics.rows[0].opens,
       humanClickCount: metrics.rows[0].clicks,
       template: template ?? null,
-      recipients: await Promise.all(recipients.map(async recipient => {
-        const result = await this.infra.pool.query(`SELECT count(*) FILTER (WHERE event_type='open' AND classification='human')::int AS "openCount", count(*) FILTER (WHERE event_type='click' AND classification='human')::int AS "clickCount", count(*) FILTER (WHERE classification <> 'human')::int AS "filteredCount" FROM tracking_events WHERE recipient_id=$1`, [recipient.id]);
-        return {...recipient, ...result.rows[0]};
-      })),
+      recipients: recipients.map(recipient=>({...recipient,openCount:0,clickCount:0,filteredCount:0,...byRecipient.get(recipient.id)})),
     };
   }
 
-  async create(workspaceId: string, dto: CreateCampaignDto) {
-    if (!dto.targetAllLeads && dto.listIds.length === 0) {
+  async create(workspaceId: string, dto: CreateCampaignDto, ownerId?: string) {
+    const manualAudience = dto.audienceMode === 'manual';
+    if (!dto.targetAllLeads && dto.listIds.length === 0 && !manualAudience) {
       throw new BadRequestException('Select at least one list or enable targetAllLeads');
     }
 
-    const [created] = await this.infra.db
+    const listIds = [...new Set(dto.listIds)];
+    const senderIds = [...new Set(dto.senderIds)];
+    const [matchingTemplates, matchingLists, matchingSenders] = await Promise.all([
+      !dto.templateId ? [] : this.infra.db.select({ id: templates.id }).from(templates)
+        .where(and(eq(templates.workspaceId, workspaceId), eq(templates.id, dto.templateId), ownerId ? executiveGrant(workspaceId, ownerId, 'template', templates.id) : undefined)),
+      this.infra.db.select({ id: lists.id }).from(lists)
+        .where(and(eq(lists.workspaceId, workspaceId), inArray(lists.id, listIds), ownerId ? eq(lists.ownerId, ownerId) : undefined)),
+      this.infra.db.select({ id: senderAccounts.id }).from(senderAccounts)
+        .where(and(eq(senderAccounts.workspaceId, workspaceId), inArray(senderAccounts.id, senderIds), ownerId ? executiveGrant(workspaceId, ownerId, 'sender', senderAccounts.id) : undefined)),
+    ]);
+    if ((!dto.messages && !matchingTemplates.length) || matchingLists.length !== listIds.length ||
+        matchingSenders.length !== senderIds.length) {
+      throw new NotFoundException('Campaign resource not found');
+    }
+
+    return this.infra.db.transaction(async tx => {
+    if (manualAudience && dto.messages) {
+      const emails = [...new Set(dto.messages.map(message => message.email.toLowerCase()))];
+      await tx.insert(contactIdentities)
+        .values(emails.map(canonicalEmail => ({ canonicalEmail })))
+        .onConflictDoNothing({ target: contactIdentities.canonicalEmail });
+      const identities = await tx.select({ id: contactIdentities.id, email: contactIdentities.canonicalEmail })
+        .from(contactIdentities).where(inArray(contactIdentities.canonicalEmail, emails));
+      const identityByEmail = new Map(identities.map(identity => [identity.email, identity.id]));
+      const existing = await tx.select({ id: leads.id, email: leads.email, status: leads.status, ownerId: leads.ownerId, identityId: leads.identityId })
+        .from(leads).where(and(eq(leads.workspaceId, workspaceId), inArray(leads.identityId, identities.map(identity => identity.id))));
+      const existingByEmail = new Map(existing.map(lead => [lead.email.toLowerCase(), lead]));
+      for (const email of emails) {
+        const lead = existingByEmail.get(email);
+        if (lead && lead.status !== 'active') {
+          throw new BadRequestException(`Recipient ${email} is not active and cannot be added to a campaign.`);
+        }
+        if (lead && lead.ownerId !== (ownerId ?? null)) {
+          throw new BadRequestException(`Recipient ${email} belongs to a different contact workspace.`);
+        }
+      }
+      const missing = emails.filter(email => !existingByEmail.has(email));
+      if (missing.length) {
+        await tx.insert(leads).values(missing.map(email => ({
+          workspaceId,
+          ownerId: ownerId ?? null,
+          identityId: identityByEmail.get(email)!,
+          email,
+        }))).onConflictDoNothing();
+      }
+      const suppressed = await tx.select({ pattern: suppressionEntries.pattern }).from(suppressionEntries)
+        .where(and(eq(suppressionEntries.workspaceId, workspaceId), inArray(suppressionEntries.pattern, [
+          ...emails,
+          ...new Set(emails.map(email => `@${email.split('@')[1]}`)),
+        ])));
+      if (suppressed.length) {
+        throw new BadRequestException('One or more manual recipients are on the workspace suppression list. Remove them before saving this campaign.');
+      }
+    }
+    const [created] = await tx
       .insert(campaigns)
       .values({
         workspaceId,
+        ownerId,
         name: dto.name,
         templateId: dto.templateId,
         targetAllLeads: dto.targetAllLeads,
-        listIds: dto.listIds,
-        senderIds: dto.senderIds,
+        audienceMode: dto.audienceMode,
+        listIds,
+        senderIds,
         trackOpens: dto.trackOpens,
         trackClicks: dto.trackClicks,
         enableHoneypot: dto.enableHoneypot,
@@ -96,7 +200,21 @@ export class CampaignsService {
         status: dto.scheduledAt ? 'scheduled' : 'draft',
       })
       .returning();
+    if (dto.messages) {
+      const inserted = await tx.execute(sql`
+        INSERT INTO campaign_messages(campaign_id,email,subject,body,follow_body,follow_days,opened_only,remaining)
+        SELECT ${created.id}, m.email, m.subject, m.body, m.follow, m.days, m.opened,m.remaining
+        FROM jsonb_to_recordset(${JSON.stringify(dto.messages)}::jsonb) AS m(email text,subject text,body text,follow text,days integer,opened boolean,remaining jsonb)
+        WHERE (SELECT count(*) FROM leads l WHERE l.workspace_id = ${workspaceId}
+          AND (${ownerId ?? null}::uuid IS NULL OR l.owner_id = ${ownerId ?? null}::uuid)
+          AND lower(l.email) = m.email AND l.status = 'active'
+          AND (${dto.targetAllLeads} OR EXISTS (SELECT 1 FROM list_leads ll WHERE ll.lead_id=l.id
+            AND ll.list_id = ANY(${'{' + listIds.join(',') + '}'}::uuid[])))) = 1
+      `);
+      if (inserted.rowCount !== dto.messages.length) throw new BadRequestException('Each recipient must be an active contact in the selected audience. Switch to manual recipients to add new addresses.');
+    }
     return created;
+    });
   }
 
   async updateSettings(
@@ -109,6 +227,7 @@ export class CampaignsService {
       trackClicks?: boolean;
       enableHoneypot?: boolean;
     },
+    ownerId?: string,
   ) {
     const safePatch: Partial<typeof campaigns.$inferInsert> = {};
     if (patch.name?.trim()) safePatch.name = patch.name.trim();
@@ -122,7 +241,7 @@ export class CampaignsService {
     const [updated] = await this.infra.db
       .update(campaigns)
       .set(safePatch)
-      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)))
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined))
       .returning();
     if (!updated) throw new NotFoundException('Campaign not found');
     return updated;
@@ -137,14 +256,16 @@ export class CampaignsService {
     workspaceId: string,
     campaignId: string,
     payload: { leadIds?: string[]; emails?: string[] },
+    ownerId?: string,
   ) {
     const [campaign] = await this.infra.db
       .select()
       .from(campaigns)
-      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)));
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
     if (!campaign) throw new NotFoundException('Campaign not found');
-    if (campaign.status === 'cancelled') {
-      throw new BadRequestException('Cannot add recipients to a cancelled campaign');
+    if (!campaign.templateId) throw new BadRequestException('Custom campaigns have a fixed audience');
+    if (campaign.status === 'completed' || campaign.status === 'cancelled') {
+      throw new BadRequestException('Cannot add recipients to a finished campaign');
     }
 
     const senderPool = campaign.senderIds ?? [];
@@ -153,23 +274,49 @@ export class CampaignsService {
     }
 
     const resolvedLeadIds = new Set<string>(payload.leadIds ?? []);
+    if (campaign.ownerId && payload.emails?.length && !ownerId) {
+      ownerId = campaign.ownerId;
+    }
 
     // Upsert raw emails into leads table if provided
     const cleanEmails = (payload.emails ?? [])
-      .map((e) => e.trim().toLowerCase())
+      .map((e) => normalizeEmailAddress(e))
       .filter((e) => e.includes('@'));
 
     if (cleanEmails.length > 0) {
-      for (const email of cleanEmails) {
-        await this.infra.db
-          .insert(leads)
-          .values({ workspaceId, email, status: 'active' })
-          .onConflictDoNothing();
+      await this.infra.db
+        .insert(contactIdentities)
+        .values(cleanEmails.map(canonicalEmail => ({ canonicalEmail })))
+        .onConflictDoNothing({ target: contactIdentities.canonicalEmail });
+      const identityRows = await this.infra.db
+        .select({ id: contactIdentities.id, canonicalEmail: contactIdentities.canonicalEmail })
+        .from(contactIdentities)
+        .where(inArray(contactIdentities.canonicalEmail, cleanEmails));
+      const identityMap = new Map(identityRows.map(r => [r.canonicalEmail, r.id]));
+
+      const insertedLeads = await this.infra.db
+        .insert(leads)
+        .values(cleanEmails.map(email => ({
+          workspaceId,
+          email,
+          identityId: identityMap.get(email)!,
+          ownerId: ownerId ?? null,
+          status: 'active',
+        })))
+        .onConflictDoNothing()
+        .returning({ id: leads.id, ownerId: leads.ownerId });
+      if (insertedLeads.length) {
+        await this.infra.db.insert(contactEnrollmentEvents).values(insertedLeads.map(l => ({
+          workspaceId,
+          leadId: l.id,
+          ownerId: l.ownerId,
+          eventType: 'upsert',
+        })));
       }
       const matched = await this.infra.db
         .select({ id: leads.id })
         .from(leads)
-        .where(and(eq(leads.workspaceId, workspaceId), inArray(leads.email, cleanEmails)));
+        .where(and(eq(leads.workspaceId, workspaceId), inArray(leads.email, cleanEmails), ownerId ? eq(leads.ownerId, ownerId) : undefined));
       for (const row of matched) resolvedLeadIds.add(row.id);
     }
 
@@ -185,13 +332,14 @@ export class CampaignsService {
     const suppressedSet = new Set(suppressedRows.map((s) => s.pattern.toLowerCase()));
 
     const candidateLeads = await this.infra.db
-      .select({ id: leads.id, senderEmail: senderAccounts.fromEmail,
+      .select({ id: leads.id,
           email: leads.email, status: leads.status })
       .from(leads)
       .where(
         and(
           eq(leads.workspaceId, workspaceId),
           inArray(leads.id, Array.from(resolvedLeadIds)),
+          campaign.ownerId ? eq(leads.ownerId, campaign.ownerId) : undefined,
         ),
       );
 
@@ -214,6 +362,7 @@ export class CampaignsService {
           leadId: lead.id,
           senderId,
           status: 'queued',
+          scheduledSendAt: new Date(Date.now() + enrolled * delayMsPerEmail),
         })
         .onConflictDoNothing()
         .returning({ id: campaignRecipients.id });
@@ -223,64 +372,122 @@ export class CampaignsService {
         continue;
       }
 
-      if (campaign.status === 'running') {
-        await this.infra.queues.emailSend.add(
-          'send-email',
-          { workspaceId, campaignId, recipientId: inserted[0].id },
-          {
-            jobId: `send-${campaignId}-${lead.id}`,
-            delay: enrolled * delayMsPerEmail,
-            priority: 10,
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 15_000 },
-          },
-        );
-      }
+      // The reconciler owns delivery and observes campaign pacing.
       enrolled += 1;
     }
 
+    if (enrolled) await this.infra.db.update(campaigns).set({
+      totalRecipients: sql`(SELECT count(*) FROM campaign_recipients WHERE campaign_id = ${campaignId})`,
+      nextReconcileAt: null,
+    }).where(eq(campaigns.id, campaignId));
     return { campaignId, enrolled, skipped };
   }
 
-  async launch(workspaceId: string, campaignId: string) {
+  async launch(workspaceId: string, campaignId: string, ownerId?: string) {
     const [campaign] = await this.infra.db
       .select()
       .from(campaigns)
-      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)));
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
     if (!campaign) throw new NotFoundException('Campaign not found');
 
-    await this.infra.db
+    const [launched] = await this.infra.db
       .update(campaigns)
-      .set({ status: 'running', startedAt: new Date() })
-      .where(eq(campaigns.id, campaignId));
+      .set({ status: 'running', startedAt: new Date(), dispatchCompletedAt: null })
+      .where(and(eq(campaigns.id, campaignId), inArray(campaigns.status, ['draft','scheduled'])))
+      .returning();
 
+    if (!launched) throw new BadRequestException('Only draft or scheduled campaigns can be launched');
     const job = await this.infra.queues.campaignDispatch.add(
       'dispatch-campaign',
       { workspaceId, campaignId },
-      { jobId: `dispatch-${campaignId}`, removeOnComplete: 50 },
+      { jobId: `dispatch-${campaignId}`, removeOnComplete: true, removeOnFail: true, attempts: 4 },
     );
 
     return { campaignId, status: 'running', dispatchJobId: job.id };
   }
 
-  async setStatus(workspaceId: string, campaignId: string, status: 'paused' | 'running' | 'cancelled') {
+  async complete(workspaceId: string, id: string, ownerId?: string) {
+    return this.infra.db.transaction(async tx => {
+      const [finished] = await tx.update(campaigns)
+        .set({status: 'completed', completedAt: new Date(), nextReconcileAt: null})
+        .where(and(eq(campaigns.id, id), eq(campaigns.workspaceId, workspaceId),
+          ownerId ? eq(campaigns.ownerId, ownerId) : undefined,
+          eq(campaigns.audienceMode, 'live'), sql`${campaigns.templateId} IS NOT NULL`,
+          inArray(campaigns.status, ['running','paused'])))
+        .returning({id: campaigns.id, status: campaigns.status});
+      if (!finished) throw new NotFoundException('No open continuous campaign found');
+      await tx.update(campaignRecipients).set({status:'skipped', errorMessage:'Campaign completed by user'})
+        .where(and(eq(campaignRecipients.campaignId,id), eq(campaignRecipients.status,'queued')));
+      return finished;
+    });
+  }
+
+  async messages(workspaceId: string, id: string, ownerId: string | undefined, after: string) {
+    const result = await this.infra.db.execute(sql`
+      SELECT m.email, m.subject, m.body, m.follow_body AS follow, m.follow_days AS days,
+        m.opened_only AS opened, m.remaining
+      FROM campaign_messages m JOIN campaigns c ON c.id=m.campaign_id
+      WHERE c.workspace_id=${workspaceId} AND c.id=${id} AND c.template_id IS NULL
+        AND (${ownerId ?? null}::uuid IS NULL OR c.owner_id=${ownerId ?? null}::uuid)
+        AND m.email > ${after}
+      ORDER BY m.email LIMIT 101`);
+    return {items:result.rows.slice(0,100), more:result.rows.length>100};
+  }
+
+  async setStatus(workspaceId: string, campaignId: string, status: 'paused' | 'running' | 'cancelled', ownerId?: string) {
     const [updated] = await this.infra.db
       .update(campaigns)
-      .set({ status })
-      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)))
+      .set({ status, nextReconcileAt: null })
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined,
+        inArray(campaigns.status, status === 'running' ? ['paused'] : status === 'paused' ? ['running'] : ['draft','scheduled','paused','running'])))
       .returning();
-    if (!updated) throw new NotFoundException('Campaign not found');
+    if (!updated) throw new NotFoundException('Campaign not found or transition unavailable');
     return updated;
   }
 
-  async remove(workspaceId: string, campaignId: string) {
+  async remove(workspaceId: string, campaignId: string, ownerId?: string) {
     const [deleted] = await this.infra.db
       .delete(campaigns)
-      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId)))
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined))
       .returning({ id: campaigns.id });
     if (!deleted) throw new NotFoundException('Campaign not found');
     return { ok: true };
   }
+  async resources(member: WorkspaceMember) {
+    const ownerId = member.role === 'executive' ? member.id : member.selectedExecutiveId;
+    const [senders, choices] = await Promise.all([
+      this.infra.db.select({ id: senderAccounts.id, label: senderAccounts.fromEmail }).from(senderAccounts)
+        .where(and(eq(senderAccounts.workspaceId, member.workspaceId), eq(senderAccounts.isActive, true),
+          ownerId ? executiveGrant(member.workspaceId, ownerId, 'sender', senderAccounts.id) : undefined)),
+      this.infra.db.select({ id: templates.id, label: templates.name }).from(templates)
+        .where(and(eq(templates.workspaceId, member.workspaceId),
+          ownerId ? executiveGrant(member.workspaceId, ownerId, 'template', templates.id) : undefined)),
+    ]);
+    return { senders, templates: choices };
+  }
+
+  async grant(workspaceId: string, input: { memberId: string; kind: 'sender' | 'template'; resourceId: string; enabled: boolean }) {
+    const { memberId, kind, resourceId, enabled } = input;
+    const [member] = await this.infra.db.select({ id: users.id }).from(users).where(and(
+      eq(users.id, memberId), eq(users.workspaceId, workspaceId), eq(users.role, 'executive'), isNull(users.disabledAt),
+    ));
+    const resource = kind === 'sender' ? senderAccounts : templates;
+    const [record] = await this.infra.db.select({ id: resource.id }).from(resource)
+      .where(and(eq(resource.id, resourceId), eq(resource.workspaceId, workspaceId)));
+    if (!member || !record) throw new NotFoundException('Grant target not found');
+    if (enabled) await this.infra.db.execute(sql`
+      INSERT INTO executive_resource_grants (workspace_id, member_id, kind, resource_id)
+      VALUES (${workspaceId}, ${memberId}, ${kind}, ${resourceId}) ON CONFLICT DO NOTHING`);
+    else await this.infra.db.execute(sql`
+      DELETE FROM executive_resource_grants WHERE workspace_id = ${workspaceId} AND member_id = ${memberId}
+        AND kind = ${kind} AND resource_id = ${resourceId}`);
+    return { enabled };
+  }
+
+}
+
+function executiveOwner(member: WorkspaceMember) {
+  return member.role === 'executive' ? member.id : member.selectedExecutiveId;
 }
 
 @Controller('campaigns')
@@ -288,23 +495,43 @@ export class CampaignsController {
   constructor(private readonly service: CampaignsService) {}
 
   @Get()
-  list(@WorkspaceId() wsId: string) {
-    return this.service.findAll(wsId);
+  list(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return this.service.findAll(member.workspaceId, executiveOwner(member));
+  }
+
+  @Get('opened-unanswered')
+  opened(@WorkspaceMemberParam() member:WorkspaceMember,@Query('after') after?:string) {
+    return this.service.opened(member.workspaceId,executiveOwner(member),after ? parseWithZod(z.string().uuid(),after) : undefined);
+  }
+
+  @Get('resources')
+  resources(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return this.service.resources(member);
+  }
+
+  @Post('resources/grant')
+  grant(@WorkspaceMemberParam() member: WorkspaceMember, @Body() body: unknown) {
+    return this.service.grant(member.workspaceId, parseWithZod(z.object({
+      memberId: z.string().uuid(),
+      resourceId: z.string().uuid(),
+      kind: z.enum(['sender', 'template']),
+      enabled: z.boolean(),
+    }).strict(), body));
   }
 
   @Get(':id')
-  detail(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.findOne(wsId, id);
+  detail(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.findOne(member.workspaceId, id, executiveOwner(member));
   }
 
   @Post()
-  create(@WorkspaceId() wsId: string, @Body() body: unknown) {
-    return this.service.create(wsId, parseWithZod(CreateCampaignSchema, body));
+  create(@WorkspaceMemberParam() member: WorkspaceMember, @Body() body: unknown) {
+    return this.service.create(member.workspaceId, parseWithZod(CreateCampaignSchema, body), executiveOwner(member));
   }
 
   @Patch(':id')
   update(
-    @WorkspaceId() wsId: string,
+    @WorkspaceMemberParam() member: WorkspaceMember,
     @Param('id') id: string,
     @Body()
     body: {
@@ -315,41 +542,51 @@ export class CampaignsController {
       enableHoneypot?: boolean;
     },
   ) {
-    return this.service.updateSettings(wsId, id, body);
+    return this.service.updateSettings(member.workspaceId, id, body, executiveOwner(member));
   }
 
   @Post(':id/recipients')
   addRecipients(
-    @WorkspaceId() wsId: string,
+    @WorkspaceMemberParam() member: WorkspaceMember,
     @Param('id') id: string,
     @Body() body: { leadIds?: string[]; emails?: string[] },
   ) {
-    return this.service.addRecipients(wsId, id, body);
+    return this.service.addRecipients(member.workspaceId, id, body, executiveOwner(member));
   }
 
   @Post(':id/launch')
-  launch(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.launch(wsId, id);
+  launch(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.launch(member.workspaceId, id, executiveOwner(member));
   }
 
   @Post(':id/pause')
-  pause(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.setStatus(wsId, id, 'paused');
+  pause(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.setStatus(member.workspaceId, id, 'paused', executiveOwner(member));
   }
 
   @Post(':id/resume')
-  resume(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.setStatus(wsId, id, 'running');
+  resume(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.setStatus(member.workspaceId, id, 'running', executiveOwner(member));
+  }
+
+  @Get(':id/messages')
+  messages(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string, @Query('after') after = '') {
+    return this.service.messages(member.workspaceId, id, executiveOwner(member), after);
+  }
+
+  @Post(':id/complete')
+  complete(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.complete(member.workspaceId, id, executiveOwner(member));
   }
 
   @Post(':id/cancel')
-  cancel(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.setStatus(wsId, id, 'cancelled');
+  cancel(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.setStatus(member.workspaceId, id, 'cancelled', executiveOwner(member));
   }
 
   @Delete(':id')
-  remove(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.remove(wsId, id);
+  remove(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.remove(member.workspaceId, id, executiveOwner(member));
   }
 }
 

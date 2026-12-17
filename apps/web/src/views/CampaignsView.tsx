@@ -1,5 +1,8 @@
-import { useSearchParams } from 'react-router-dom';
-import React, { useMemo, useState } from 'react';
+import {SequencePanel,SequenceTabs} from '../components/SequencePanel';
+import {OpenedList} from '../components/OpenedList';
+import { CustomMessages, ready, SavedMessages, type Message } from '../components/CustomMessages';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
@@ -51,8 +54,11 @@ import {
   TabsTrigger,
   Textarea,
 } from '../components/ui';
-import { apiFetch } from '../lib/api';
+import { CampaignGrantsDialog } from './CampaignGrantsDialog';
+import { apiFetch, viewUser } from '../lib/api';
 import {
+  mapCampaign,
+  loadWorkspaceContacts,
   useWorkspace,
   type CampaignRecord,
   type CampaignRecipientRecord,
@@ -72,6 +78,7 @@ function formatDelayLabel(seconds: number): string {
 }
 
 const DELAY_PRESETS = [
+  { label: '5s', value: 5 },
   { label: '10s', value: 10 },
   { label: '15s', value: 15 },
   { label: '30s', value: 30 },
@@ -87,8 +94,6 @@ export function CampaignsView() {
     templates,
     lists,
     senders,
-    leads,
-    setLeads,
     updateCampaignStatus,
     updateCampaignDelay,
     enrollRecipientsInCampaign,
@@ -96,22 +101,34 @@ export function CampaignsView() {
 
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedCampaignId = searchParams.get('campaign');
-  const setSelectedCampaignId = (id: string | null) => setSearchParams(id ? {campaign: id} : {});
+  const setSelectedCampaignId = (id: string | null) => setSearchParams({...viewUser?{viewUser}:{},...id?{campaign:id}:{}});
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
   // Create Campaign Dialog
-  const [createOpen, setCreateOpen] = useState(false);
+  const {pathname} = useLocation();
+  const navigate = useNavigate();
+  const mode = pathname.split('/')[2];
+  const custom = mode === 'custom';
+  const createOpen = pathname.endsWith('/new');
+  const section = custom ? 'custom' : 'bulk';
+  const scope = viewUser ? '?viewUser='+encodeURIComponent(viewUser) : '';
+  const [saving,setSaving]=useState(false);
+  const [saveError,setSaveError]=useState('');
   const [name, setName] = useState('');
+  const [followTab,setFollowTab]=useState(false);
+  const [messages,setMessages] = useState<Message[] | null>(custom ? [] : null);
   const [templateId, setTemplateId] = useState<string>(templates[0]?.id ?? '');
   const [audienceMode, setAudienceMode] = useState<string>('all');
+  const liveEnrollment = !custom;
   const [selectedSenderIds, setSelectedSenderIds] = useState<string[]>(
-    senders.map((s) => s.id),
+    senders.filter((s) => s.isActive).map((s) => s.id),
   );
+  const [senderSelectionInitialized, setSenderSelectionInitialized] = useState(senders.length > 0);
   const [trackOpens, setTrackOpens] = useState(true);
   const [trackClicks, setTrackClicks] = useState(true);
   const [enableHoneypot, setEnableHoneypot] = useState(true);
-  const [minDelaySeconds, setMinDelaySeconds] = useState('60');
+  const [minDelaySeconds, setMinDelaySeconds] = useState('5');
 
   // Detail View: Edit Delay & Add Leads to Running Campaign
   const [customDelayInput, setCustomDelayInput] = useState('');
@@ -120,9 +137,56 @@ export function CampaignsView() {
   const [enrollLeadIds, setEnrollLeadIds] = useState<Set<string>>(new Set());
   const [enrollRawEmails, setEnrollRawEmails] = useState('');
 
+  const [leads, setLeads] = useState<LeadRecord[]>([]);
+  const [contactsReady, setContactsReady] = useState(false);
+  const [contactsError, setContactsError] = useState('');
+  const manualAudience = custom && audienceMode === 'manual';
+  const needsContacts = (createOpen && custom && !manualAudience) || enrollOpen;
+  useEffect(() => {
+    if (!needsContacts) {
+      if (createOpen && custom && manualAudience) {
+        setLeads([]);
+        setContactsError('');
+        setContactsReady(true);
+      } else {
+        setContactsReady(false);
+      }
+      return;
+    }
+    const controller = new AbortController();
+    setContactsError('');
+    setContactsReady(false);
+    setLeads([]);
+    void loadWorkspaceContacts(controller.signal, audienceMode==='all'?undefined:audienceMode).then(items => {
+      if (controller.signal.aborted) return;
+      setLeads(items);
+      setContactsReady(true);
+    }, () => {
+      if (!controller.signal.aborted) setContactsError('Could not load contacts. Reopen the dialog to retry.');
+    });
+    return () => controller.abort();
+  }, [needsContacts,audienceMode,createOpen,custom,manualAudience]);
+
   const templateMap = useMemo(() => new Map(templates.map((t) => [t.id, t])), [templates]);
   const senderMap = useMemo(() => new Map(senders.map((s) => [s.id, s])), [senders]);
-  const listMap = useMemo(() => new Map(lists.map((l) => [l.id, l])), [lists]);
+  const activeEmails=useMemo(()=>leads.filter(l=>l.status==='active').map(l=>l.email.toLowerCase()),[leads]);
+  const allowed=useMemo(()=>new Set(activeEmails),[activeEmails]);
+  const invalid=messages?.filter(m=>!ready(m) || (!manualAudience && !allowed.has(m.email)) || (!trackOpens && (m.opened || m.remaining?.some(s=>s.opened))))??[];
+
+  useEffect(() => {
+    if (senderSelectionInitialized || !senders.length) return;
+    setSelectedSenderIds(senders.filter(sender => sender.isActive).map(sender => sender.id));
+    setSenderSelectionInitialized(true);
+  }, [senders,senderSelectionInitialized]);
+
+  useEffect(() => {
+    if (!createOpen || !custom || manualAudience || !contactsReady) return;
+    setMessages(previous => {
+      if (!previous) return previous;
+      const saved = new Map(previous.map(message => [message.email.toLowerCase(), message]));
+      return activeEmails.map(email => saved.get(email) ?? { email, subject: '', body: '' });
+    });
+  }, [createOpen,custom,manualAudience,contactsReady,activeEmails]);
 
   const selectedCampaign = useMemo(
     () => campaigns.find((c) => c.id === selectedCampaignId) ?? null,
@@ -132,6 +196,8 @@ export function CampaignsView() {
   const filteredCampaigns = useMemo(() => {
     const q = search.trim().toLowerCase();
     return campaigns.filter((c) => {
+      if(!!c.followParent!==followTab)return false;
+      if(mode==='bulk' && !c.templateId || custom && c.templateId)return false;
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
       if (!q) return true;
       const tplName = templateMap.get(c.templateId)?.name ?? '';
@@ -141,7 +207,7 @@ export function CampaignsView() {
         tplName.toLowerCase().includes(q)
       );
     });
-  }, [campaigns, search, statusFilter, templateMap]);
+  }, [campaigns, search, statusFilter, templateMap,followTab,mode,custom]);
 
   const toggleSender = (id: string) => {
     setSelectedSenderIds((prev) =>
@@ -149,31 +215,32 @@ export function CampaignsView() {
     );
   };
 
+  const handleAudienceChange = (next: string) => {
+    const hasDraftContent = messages?.some(message => message.subject.trim() || message.body.trim() || message.follow?.trim() || message.remaining?.some(step => step.body.trim()));
+    if (next !== audienceMode && next !== 'manual' && hasDraftContent &&
+      !window.confirm('Changing the target audience replaces the recipient set. Continue and keep only contacts from the new audience?')) return;
+    setAudienceMode(next);
+  };
+
   const handleCreateCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !templateId || selectedSenderIds.length === 0) return;
+    if (!name.trim() || (messages ? !messages.length : !templateId) || selectedSenderIds.length === 0) return;
 
-    const targetLeads =
-      audienceMode === 'all'
-        ? leads
-        : audienceMode === 'unassigned'
-          ? leads.filter((l) => l.lists.length === 0)
-          : leads.filter((l) => {
-              const lst = listMap.get(audienceMode);
-              return lst ? l.lists.includes(lst.name) : false;
-            });
-
-    const targetAllLeads = audienceMode === 'all' || audienceMode === 'unassigned';
+    if(saving || invalid.length || (messages?.length ?? 0)>10000)return;
+    setSaving(true);
+    setSaveError('');
+    const targetAllLeads = audienceMode === 'all' || manualAudience;
     const listIds = targetAllLeads ? [] : [audienceMode];
-    const delay = Math.max(5, Number(minDelaySeconds) || 60);
+    const delay = Math.max(5, Number(minDelaySeconds) || 5);
 
     try {
       const saved = await apiFetch<{ id: string; status: string; createdAt: string }>('/campaigns', {
         method: 'POST',
         body: JSON.stringify({
           name: name.trim(),
-          templateId,
+          ...(messages ? { messages } : { templateId }),
           targetAllLeads,
+          audienceMode: messages && manualAudience ? 'manual' : !messages && liveEnrollment ? 'live' : 'snapshot',
           listIds,
           senderIds: selectedSenderIds,
           trackOpens,
@@ -182,55 +249,11 @@ export function CampaignsView() {
           minDelaySeconds: delay,
         }),
       });
-      await apiFetch(`/campaigns/${saved.id}/launch`, {method: 'POST'});
-      const created: CampaignRecord = {
-        id: saved.id,
-        name: name.trim(),
-        status: 'running',
-        templateId,
-        targetAllLeads,
-        listIds,
-        senderIds: selectedSenderIds,
-        trackOpens,
-        trackClicks,
-        enableHoneypot,
-        minDelaySeconds: delay,
-        createdAt: String(saved.createdAt ?? '').slice(0, 10),
-        startedAt: null,
-        sentCount: 0,
-        humanOpenCount: 0,
-        botOpenCount: 0,
-        humanClickCount: 0,
-        botClickCount: 0,
-        replyCount: 0,
-        bounceCount: 0,
-        unsubscribeCount: 0,
-        botBreakdown: {
-          appleMpp: 0,
-          securityScanners: 0,
-          honeypotTraps: 0,
-          sub5sBursts: 0,
-        },
-        recipients: targetLeads.map((l, idx) => ({
-          id: `rec-${Date.now()}-${idx}`,
-          leadEmail: l.email,
-          leadName: [l.firstName, l.lastName].filter(Boolean).join(' ') || l.email,
-          company: l.company || '—',
-          senderEmail:
-            senderMap.get(selectedSenderIds[idx % selectedSenderIds.length])?.fromEmail ??
-            'sender@mailforge.io',
-          status: 'queued',
-          sentAt: null,
-        })),
-      };
-      setCampaigns((prev) => [created, ...prev]);
-      setName('');
-      setCreateOpen(false);
-      setSelectedCampaignId(created.id);
-      setCustomDelayInput(String(created.minDelaySeconds));
+      setCampaigns(prev=>[mapCampaign(saved),...prev]);
+      navigate('/campaigns/'+section+'?campaign='+saved.id+(viewUser?'&viewUser='+encodeURIComponent(viewUser):''));
     } catch {
-      // Keep the dialog open if the API is unavailable.
-    }
+      setSaveError('Could not save. Check the audience, message fields and sender selection before retrying.');
+    } finally {setSaving(false);}
   };
 
   const [deleteTarget, setDeleteTarget] = useState<CampaignRecord | null>(null);
@@ -383,18 +406,20 @@ export function CampaignsView() {
               <p className="mt-0.5 text-sm text-muted-foreground">
                 Created {selectedCampaign.createdAt}
                 {selectedCampaign.startedAt ? ` · Started ${selectedCampaign.startedAt}` : ''} ·
-                Template: {tpl?.name ?? 'Untitled'}
+                {tpl?.name ?? 'Custom messages'} · {selectedCampaign.audienceMode==='live'?'Continuous enrollment':'Fixed audience'}
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2 xl:max-w-[32rem]">
-            {selectedCampaign.status !== 'cancelled' && (
+            {selectedCampaign.audienceMode==='live' && selectedCampaign.templateId && ['running','waiting_for_quota','needs_attention','paused'].includes(selectedCampaign.status) &&
+              <Button variant="outline" size="sm" onClick={()=>updateCampaignStatus(selectedCampaign.id,'completed')}>Mark complete</Button>}
+            {selectedCampaign.templateId && !['completed','cancelled'].includes(selectedCampaign.status) && (
               <Button variant="outline" size="sm" onClick={() => setEnrollOpen(true)}>
                 <UserPlus className="h-4 w-4" /> Add Leads / Emails
               </Button>
             )}
-            {selectedCampaign.status === 'running' && (
+            {(['running', 'waiting_for_quota', 'needs_attention'].includes(selectedCampaign.status)) && (
               <Button
                 variant="outline"
                 size="sm"
@@ -408,7 +433,7 @@ export function CampaignsView() {
                 size="sm"
                 onClick={() => updateCampaignStatus(selectedCampaign.id, 'running')}
               >
-                <Play className="h-4 w-4" /> Resume
+                <Play className="h-4 w-4" /> {selectedCampaign.status==='draft'?'Launch':'Resume'}
               </Button>
             )}
             {selectedCampaign.status !== 'cancelled' && selectedCampaign.status !== 'completed' && (
@@ -445,7 +470,7 @@ export function CampaignsView() {
                 {pct(selectedCampaign.humanOpenCount, selectedCampaign.sentCount)}
               </div>
               <p className="text-xs text-muted-foreground">
-                {selectedCampaign.humanOpenCount} unique human opens � {selectedCampaign.totalHumanOpenCount ?? 0} total
+                {selectedCampaign.humanOpenCount} unique human opens � {selectedCampaign.totalHumanOpenCount ?? 0} total
               </p>
             </CardContent>
           </Card>
@@ -458,7 +483,7 @@ export function CampaignsView() {
                 {pct(selectedCampaign.humanClickCount, selectedCampaign.sentCount)}
               </div>
               <p className="text-xs text-muted-foreground">
-                {selectedCampaign.humanClickCount} unique human clicks � {selectedCampaign.totalHumanClickCount ?? 0} total
+                {selectedCampaign.humanClickCount} unique human clicks � {selectedCampaign.totalHumanClickCount ?? 0} total
               </p>
             </CardContent>
           </Card>
@@ -489,6 +514,8 @@ export function CampaignsView() {
         </div>
 
         {/* Campaign Detail Tabs */}
+        {!selectedCampaign.templateId && <><SavedMessages id={selectedCampaign.id}/><SequencePanel id={selectedCampaign.id}/></>}
+        <OpenedList />
         <Tabs defaultValue="recipients" className="space-y-4">
           <TabsList>
             <TabsTrigger value="recipients">
@@ -684,6 +711,7 @@ export function CampaignsView() {
             </DialogHeader>
 
             <form onSubmit={handleEnrollRecipients} className="space-y-4">
+              {!contactsReady && <p role="status">{contactsError || 'Loading contacts�'}</p>}
               {availableLeadsToAdd.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
@@ -755,7 +783,7 @@ export function CampaignsView() {
                 </Button>
                 <Button
                   type="submit"
-                  disabled={enrollLeadIds.size === 0 && !enrollRawEmails.includes('@')}
+                  disabled={!contactsReady || enrollLeadIds.size === 0 && !enrollRawEmails.includes('@')}
                 >
                   <UserPlus className="h-4 w-4" /> Enroll &amp; Queue
                 </Button>
@@ -767,22 +795,192 @@ export function CampaignsView() {
     );
   }
 
+  if(createOpen) return <div className="mx-auto max-w-5xl space-y-5">
+    <Link className="inline-flex items-center gap-2 text-sm text-muted-foreground" to={'/campaigns/'+section+scope}><ArrowLeft size={16}/>Back to {section} campaigns</Link>
+    <h1 className="text-2xl font-semibold">New {section} campaign</h1>
+          <form onSubmit={handleCreateCampaign} className="space-y-4">
+              {custom && !contactsReady && <p role="status">{contactsError || 'Loading contacts…'}</p>}
+            <div className="space-y-2">
+              <Label htmlFor="camp-name">Campaign Name *</Label>
+              <Input
+                id="camp-name"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. December Founder Outreach"
+              />
+            </div>
+
+            <div className={custom?'space-y-2':'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+              <div className="space-y-2">
+
+            {messages === null && <><Label>Email Template *</Label>
+                <Select value={templateId} onValueChange={setTemplateId}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Choose template" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {templates.map((t) => (
+                      <SelectItem key={t.id} value={t.id}>
+                        {t.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select></>}
+              </div>
+
+              <div className="space-y-2">
+                <Label>Target Audience *</Label>
+                <Select value={audienceMode} onValueChange={handleAudienceChange}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Choose audience" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">{viewUser ? 'Executive master list · active contacts' : 'Workspace master list · all active contacts'}</SelectItem>
+                    {lists.map((lst) => (
+                      <SelectItem key={lst.id} value={lst.id}>
+                        List: {lst.name}
+                      </SelectItem>
+                    ))}
+                    {custom && <SelectItem value="manual">Add recipients manually</SelectItem>}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {messages ? <>
+              <CustomMessages onExtend={() => setAudienceMode('manual')} value={messages} change={setMessages} contacts={manualAudience ? undefined : activeEmails}/>
+              {messages.length>10000 && <p role="alert" className="text-sm text-destructive">Custom campaigns support up to 10,000 recipients.</p>}
+              {!!invalid.length && <p role="alert" className="text-sm text-destructive">{invalid.length} messages need attention. Check each subject, body, audience membership and tracking requirement. First address: {invalid[0].email}</p>}
+            </> : <div className="rounded-lg border-l-4 border-emerald-600 bg-emerald-500/10 p-4 text-sm">
+              <strong>Continuous enrollment</strong>
+              <p>Each eligible contact gets this template once. New contacts join automatically, even after the queue empties. Sending waits for daily limits to reset. Pause temporarily or mark the campaign complete to stop permanently.</p>
+            </div>}
+
+            {/* Delay Between Emails Picker */}
+            <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-semibold">Minimum campaign delay (all senders)</Label>
+                <span className="text-xs text-muted-foreground">
+                  Current: {formatDelayLabel(Number(minDelaySeconds) || 5)}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {DELAY_PRESETS.map((p) => (
+                  <Button
+                    key={p.value}
+                    type="button"
+                    size="sm"
+                    variant={Number(minDelaySeconds) === p.value ? 'default' : 'outline'}
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => setMinDelaySeconds(String(p.value))}
+                  >
+                    {p.label}
+                  </Button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <Label htmlFor="create-delay-sec" className="text-xs text-muted-foreground">
+                  Or custom seconds:
+                </Label>
+                <Input
+                  id="create-delay-sec"
+                  type="text"
+                  inputMode="numeric"
+                  value={minDelaySeconds}
+                  onChange={(e) => setMinDelaySeconds(e.target.value.replace(/[^0-9]/g, ''))}
+                  className="h-7 w-24 text-center text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Rotating Sender Accounts ({selectedSenderIds.length} selected)</Label>
+              <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
+                {senders.map((snd) => (
+                  <label
+                    key={snd.id}
+                    className="flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 hover:bg-accent"
+                  >
+                    <span className="flex items-center gap-2.5 text-sm">
+                      <Checkbox
+                        checked={selectedSenderIds.includes(snd.id)}
+                        onCheckedChange={() => toggleSender(snd.id)}
+                      />
+                      <span>
+                        <span className="font-medium text-foreground">{snd.fromName}</span>{' '}
+                        <span className="text-xs text-muted-foreground">({snd.fromEmail})</span>
+                      </span>
+                    </span>
+                    <Badge variant="secondary" className="uppercase text-[10px]">
+                      {snd.isActive ? snd.provider : 'Paused'}
+                    </Badge>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-muted/30 p-3 sm:grid-cols-3">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="sw-opens" className="text-xs font-medium">
+                  Track Opens
+                </Label>
+                <Switch id="sw-opens" checked={trackOpens} onCheckedChange={setTrackOpens} />
+              </div>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="sw-clicks" className="text-xs font-medium">
+                  Track Clicks
+                </Label>
+                <Switch id="sw-clicks" checked={trackClicks} onCheckedChange={setTrackClicks} />
+              </div>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="sw-hp" className="text-xs font-medium">
+                  Honeypot Trap
+                </Label>
+                <Switch
+                  id="sw-hp"
+                  checked={enableHoneypot}
+                  onCheckedChange={setEnableHoneypot}
+                />
+              </div>
+            </div>
+
+            {saveError && <p role="alert" className="text-destructive">{saveError}</p>}
+            <div className="flex flex-wrap items-center justify-end gap-3 border-t pt-4">
+              <span className="mr-auto text-sm text-muted-foreground">Saving a draft does not send email.</span>
+              <Button type="button" variant="outline" onClick={() => navigate('/campaigns/'+section+scope)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving || !name.trim() || !selectedSenderIds.length || (messages ? !contactsReady || !messages.length || messages.length>10000 || !!invalid.length : !templateId)}>
+                <Check className="h-4 w-4" /> {saving?'Saving…':'Save draft'}
+              </Button>
+            </div>
+          </form>
+  </div>;
+
   // Campaign List View
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">Campaigns</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{custom?'Custom campaigns':mode==='bulk'?'Bulk campaigns':'Campaigns'}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Click any campaign to inspect recipients, edit send delay, add new emails, or pause/resume/cancel dispatch.
+            {custom?'Write a different subject, message and follow-up sequence for each recipient.':mode==='bulk'?'One template for current and future contacts. You decide when enrollment ends.':'Choose one shared template or write individual emails.'}
           </p>
         </div>
-        <Button size="sm" onClick={() => setCreateOpen(true)}>
-          <Plus className="h-4 w-4" /> New Campaign
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <CampaignGrantsDialog />
+          {mode!=='custom' && <Button size="sm" onClick={()=>navigate('/campaigns/bulk/new'+scope)}><Plus size={16}/>New bulk campaign</Button>}
+          {mode!=='bulk' && <Button size="sm" variant={custom?'default':'outline'} onClick={()=>navigate('/campaigns/custom/new'+scope)}><Plus size={16}/>New custom campaign</Button>}
+        </div>
       </div>
 
-      {/* Search & Status Dropdown */}
+      <nav aria-label="Campaign type" className="flex flex-wrap gap-5 border-b text-sm">
+        {['','bulk','custom'].map((kind,i)=><Link key={kind} aria-current={(mode||'')===kind?'page':undefined}
+          className={'border-b-2 pb-3 font-medium '+((mode||'')===kind?'border-emerald-600':'border-transparent text-muted-foreground')}
+          to={'/campaigns'+(kind?'/'+kind:'')+scope}>{['All campaigns','Bulk','Custom'][i]}</Link>)}
+      </nav>
+      {mode!=='bulk' && <SequenceTabs active={followTab} onChange={setFollowTab}/>}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
         <div className="relative max-w-md flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -801,6 +999,8 @@ export function CampaignsView() {
             <SelectContent>
               <SelectItem value="all">All Statuses</SelectItem>
               <SelectItem value="running">Running</SelectItem>
+              <SelectItem value="waiting_for_quota">Waiting for quota</SelectItem>
+              <SelectItem value="needs_attention">Needs attention</SelectItem>
               <SelectItem value="paused">Paused</SelectItem>
               <SelectItem value="draft">Draft</SelectItem>
               <SelectItem value="cancelled">Cancelled</SelectItem>
@@ -840,10 +1040,10 @@ export function CampaignsView() {
                     <TableRow key={c.id} className="cursor-pointer">
                       <TableCell onClick={() => openCampaignDetail(c)}>
                         <div className="font-semibold text-foreground hover:underline">
-                          {c.name}
+                          {c.name} {c.audienceMode === 'live' && <Badge variant="outline">Live</Badge>}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {tpl?.name ?? 'Untitled Template'} · {c.senderIds.length} sender
+                          {tpl?.name ?? 'Custom messages'} · {c.senderIds.length} sender
                           {c.senderIds.length === 1 ? '' : 's'}
                         </div>
                       </TableCell>
@@ -901,7 +1101,7 @@ export function CampaignsView() {
                           >
                             Open
                           </Button>
-                          {c.status === 'running' && (
+                          {(['running', 'waiting_for_quota', 'needs_attention'].includes(c.status)) && (
                             <Button
                               variant="outline"
                               size="icon-sm"
@@ -915,7 +1115,7 @@ export function CampaignsView() {
                             <Button
                               variant="outline"
                               size="icon-sm"
-                              title="Resume"
+                              title={c.status==='draft'?'Launch':'Resume'}
                               onClick={() => updateCampaignStatus(c.id, 'running')}
                             >
                               <Play className="h-3.5 w-3.5" />
@@ -954,167 +1154,6 @@ export function CampaignsView() {
         <DialogContent><DialogHeader><DialogTitle>Delete campaign?</DialogTitle><DialogDescription>Delete {deleteTarget?.name}? This cannot be undone.</DialogDescription></DialogHeader>
         {deleteError && <p role="alert" className="text-destructive">{deleteError}</p>}
         <DialogFooter><Button variant="outline" onClick={() => setDeleteTarget(null)}>Cancel</Button><Button variant="destructive" onClick={() => deleteTarget && void handleDeleteCampaign(deleteTarget)}>Delete campaign</Button></DialogFooter></DialogContent>
-      </Dialog>
-      {/* New Campaign Dialog with Delay Presets & Custom Seconds */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="max-w-xl">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Rocket className="h-4 w-4" /> Launch New Campaign
-            </DialogTitle>
-            <DialogDescription>
-              Configure audience, template, sender pool, send delay, and bot-proof tracking.
-            </DialogDescription>
-          </DialogHeader>
-
-          <form onSubmit={handleCreateCampaign} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="camp-name">Campaign Name *</Label>
-              <Input
-                id="camp-name"
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. December Founder Outreach"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label>Email Template *</Label>
-                <Select value={templateId} onValueChange={setTemplateId}>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Choose template" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {templates.map((t) => (
-                      <SelectItem key={t.id} value={t.id}>
-                        {t.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-2">
-                <Label>Target Audience *</Label>
-                <Select value={audienceMode} onValueChange={setAudienceMode}>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Choose audience" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All Active Leads ({leads.length})</SelectItem>
-                    <SelectItem value="unassigned">
-                      Unassigned / Global Leads ({leads.filter((l) => l.lists.length === 0).length})
-                    </SelectItem>
-                    {lists.map((lst) => (
-                      <SelectItem key={lst.id} value={lst.id}>
-                        List: {lst.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            {/* Delay Between Emails Picker */}
-            <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3.5">
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-semibold">Delay Between Emails</Label>
-                <span className="text-xs text-muted-foreground">
-                  Current: {formatDelayLabel(Number(minDelaySeconds) || 60)}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {DELAY_PRESETS.map((p) => (
-                  <Button
-                    key={p.value}
-                    type="button"
-                    size="sm"
-                    variant={Number(minDelaySeconds) === p.value ? 'default' : 'outline'}
-                    className="h-7 px-2.5 text-xs"
-                    onClick={() => setMinDelaySeconds(String(p.value))}
-                  >
-                    {p.label}
-                  </Button>
-                ))}
-              </div>
-              <div className="flex items-center gap-2 pt-1">
-                <Label htmlFor="create-delay-sec" className="text-xs text-muted-foreground">
-                  Or custom seconds:
-                </Label>
-                <Input
-                  id="create-delay-sec"
-                  type="text"
-                  inputMode="numeric"
-                  value={minDelaySeconds}
-                  onChange={(e) => setMinDelaySeconds(e.target.value.replace(/[^0-9]/g, ''))}
-                  className="h-7 w-24 text-center text-xs"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label>Rotating Sender Accounts ({selectedSenderIds.length} selected)</Label>
-              <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
-                {senders.map((snd) => (
-                  <label
-                    key={snd.id}
-                    className="flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 hover:bg-accent"
-                  >
-                    <span className="flex items-center gap-2.5 text-sm">
-                      <Checkbox
-                        checked={selectedSenderIds.includes(snd.id)}
-                        onCheckedChange={() => toggleSender(snd.id)}
-                      />
-                      <span>
-                        <span className="font-medium text-foreground">{snd.fromName}</span>{' '}
-                        <span className="text-xs text-muted-foreground">({snd.fromEmail})</span>
-                      </span>
-                    </span>
-                    <Badge variant="secondary" className="uppercase text-[10px]">
-                      {snd.provider}
-                    </Badge>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-muted/30 p-3 sm:grid-cols-3">
-              <div className="flex items-center justify-between">
-                <Label htmlFor="sw-opens" className="text-xs font-medium">
-                  Track Opens
-                </Label>
-                <Switch id="sw-opens" checked={trackOpens} onCheckedChange={setTrackOpens} />
-              </div>
-              <div className="flex items-center justify-between">
-                <Label htmlFor="sw-clicks" className="text-xs font-medium">
-                  Track Clicks
-                </Label>
-                <Switch id="sw-clicks" checked={trackClicks} onCheckedChange={setTrackClicks} />
-              </div>
-              <div className="flex items-center justify-between">
-                <Label htmlFor="sw-hp" className="text-xs font-medium">
-                  Honeypot Trap
-                </Label>
-                <Switch
-                  id="sw-hp"
-                  checked={enableHoneypot}
-                  onCheckedChange={setEnableHoneypot}
-                />
-              </div>
-            </div>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={selectedSenderIds.length === 0}>
-                <Rocket className="h-4 w-4" /> Launch Campaign
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
       </Dialog>
     </div>
   );

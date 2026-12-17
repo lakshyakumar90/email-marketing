@@ -1,4 +1,5 @@
 import {
+  bigserial,
   index,
   jsonb,
   pgTable,
@@ -16,6 +17,12 @@ export const workspaces = pgTable('workspaces', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+export const contactIdentities = pgTable('contact_identities', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  canonicalEmail: text('canonical_email').notNull().unique(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const users = pgTable(
   'users',
   {
@@ -25,6 +32,8 @@ export const users = pgTable(
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     email: text('email').notNull().unique(),
     passwordHash: text('password_hash').notNull(),
+    authUserId: text('auth_user_id'),
+    disabledAt: timestamp('disabled_at', { withTimezone: true }),
     name: text('name').notNull(),
     role: text('role').notNull().default('owner'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -38,9 +47,12 @@ export const leads = pgTable(
   'leads',
   {
     id: uuid('id').defaultRandom().primaryKey(),
+    ownerId: uuid('owner_id'),
     workspaceId: uuid('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
+    identityId: uuid('identity_id')
+      .references(() => contactIdentities.id, { onDelete: 'restrict' }),
     email: text('email').notNull(),
     firstName: text('first_name'),
     lastName: text('last_name'),
@@ -57,6 +69,8 @@ export const leads = pgTable(
   },
   (t) => ({
     workspaceEmailUniq: uniqueIndex('leads_workspace_email_uniq').on(t.workspaceId, t.email),
+    workspaceIdentityUniq: uniqueIndex('leads_workspace_identity_uniq').on(t.workspaceId, t.identityId),
+    identityIdx: index('leads_identity_idx').on(t.identityId),
     workspaceCursorIdx: index('leads_workspace_id_idx').on(t.workspaceId, t.id),
     statusIdx: index('leads_status_idx').on(t.workspaceId, t.status),
   }),
@@ -66,6 +80,7 @@ export const lists = pgTable(
   'lists',
   {
     id: uuid('id').defaultRandom().primaryKey(),
+    ownerId: uuid('owner_id'),
     workspaceId: uuid('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
@@ -113,3 +128,32 @@ export const suppressionEntries = pgTable(
     workspacePatternUniq: uniqueIndex('suppression_ws_pattern_uniq').on(t.workspaceId, t.pattern),
   }),
 );
+
+export const contactEnrollmentEvents = pgTable(
+  'contact_enrollment_events',
+  {
+    seq: bigserial('seq', { mode: 'number' }).primaryKey(),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    leadId: uuid('lead_id')
+      .notNull()
+      .references(() => leads.id, { onDelete: 'cascade' }),
+    ownerId: uuid('owner_id'),
+    eventType: text('event_type').notNull().default('upsert'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => ({
+    workspaceSeqIdx: index('contact_enrollment_events_ws_seq_idx').on(t.workspaceId, t.seq),
+  }),
+);
+
+export const workspaceClientRoutes = pgTable('workspace_client_routes', {
+  workspaceId: uuid('workspace_id')
+    .primaryKey()
+    .references(() => workspaces.id, { onDelete: 'cascade' }),
+  clientUserId: uuid('client_user_id').references(() => users.id, { onDelete: 'set null' }),
+  handoffEmail: text('handoff_email'),
+  updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});

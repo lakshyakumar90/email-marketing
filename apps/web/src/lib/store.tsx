@@ -1,5 +1,13 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import { normalizeContactColumns } from '../../../../packages/shared/src/csv';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { apiFetch } from './api';
+
+export function contactName(contact: { firstName?: string | null; lastName?: string | null; customFields?: Record<string, unknown> }) {
+  const full = contact.customFields?.full_name;
+  return typeof full === 'string' && full.trim()
+    ? full.trim()
+    : [contact.firstName, contact.lastName].filter(Boolean).join(' ').trim();
+}
 
 export interface LeadRecord {
   id: string;
@@ -32,6 +40,52 @@ export interface WarmupPlanRecord {
   daySchedule: Record<number, number>;
 }
 
+type ApiWarmupPlan = Partial<WarmupPlanRecord> & {
+  id: string;
+  name: string;
+  startDailyCap?: number;
+  dailyIncrement?: number;
+  maxDailyCap?: number;
+  customSchedule?: Array<{ day: number; maxSends: number }> | null;
+};
+
+export function mapWarmupPlan(plan: ApiWarmupPlan): WarmupPlanRecord {
+  const startDailyLimit = Number(plan.startDailyLimit ?? plan.startDailyCap ?? 5);
+  const dailyIncrement = Number(plan.dailyIncrement ?? 5);
+  const maxDailyLimit = Number(plan.maxDailyLimit ?? plan.maxDailyCap ?? 60);
+  const schedule: Record<number, number> = {};
+  if (Array.isArray(plan.customSchedule)) {
+    for (const item of plan.customSchedule) {
+      const day = Number(item?.day);
+      const cap = Number(item?.maxSends);
+      if (Number.isInteger(day) && day > 0 && Number.isFinite(cap) && cap > 0) schedule[day] = cap;
+    }
+  }
+  if (plan.daySchedule && typeof plan.daySchedule === 'object') {
+    for (const [rawDay, rawCap] of Object.entries(plan.daySchedule)) {
+      const day = Number(rawDay);
+      const cap = Number(rawCap);
+      if (Number.isInteger(day) && day > 0 && Number.isFinite(cap) && cap > 0) schedule[day] = cap;
+    }
+  }
+  if (!Object.keys(schedule).length) {
+    for (let day = 1; day <= 30; day++) {
+      schedule[day] = Math.min(maxDailyLimit, startDailyLimit + (day - 1) * dailyIncrement);
+    }
+  }
+  return {
+    id: plan.id,
+    name: plan.name,
+    description: typeof plan.description === 'string' && plan.description
+      ? plan.description
+      : `Starts at ${startDailyLimit}/day, +${dailyIncrement}/day up to ${maxDailyLimit}/day.`,
+    startDailyLimit,
+    dailyIncrement,
+    maxDailyLimit,
+    daySchedule: schedule,
+  };
+}
+
 export interface SenderRecord {
   id: string;
   provider: 'gmail' | 'outlook' | 'smtp' | 'ses';
@@ -40,6 +94,7 @@ export interface SenderRecord {
   replyToEmail: string;
   dailyLimit: number;
   sentToday: number;
+  quota?: { used: number; remaining: number; nextSendAt: string | null };
   warmupEnabled: boolean;
   warmupDay: number;
   warmupPlanId: string | null;
@@ -69,10 +124,12 @@ export interface CampaignRecipientRecord {
 }
 
 export interface CampaignRecord {
+  followParent?:string;
   id: string;
   name: string;
-  status: 'draft' | 'scheduled' | 'running' | 'paused' | 'completed' | 'cancelled';
+  status: 'draft' | 'scheduled' | 'running' | 'paused' | 'completed' | 'cancelled' | 'waiting_for_quota' | 'needs_attention';
   templateId: string;
+  audienceMode?: 'live' | 'snapshot' | 'manual';
   targetAllLeads: boolean;
   listIds: string[];
   senderIds: string[];
@@ -127,6 +184,7 @@ export interface ReplyThreadRecord {
   category: 'interested' | 'out_of_office' | 'not_interested' | 'unsubscribe';
   receivedAt: string;
   isRead: boolean;
+  readRevision?: number;
   messages: ReplyMessage[];
 }
 
@@ -153,7 +211,7 @@ export const DEFAULT_UNSUBSCRIBE_FOOTER = `<div data-mailforge-unsubscribe="true
   <a href="{{unsubscribe_url}}" style="display:inline-block;padding:6px 14px;border:1px solid #d4d4d4;border-radius:6px;color:#404040;text-decoration:none;font-weight:500;font-size:12px;">Unsubscribe</a>
 </div>`;
 
-type ApiLead = {
+export type ApiLead = {
   id: string;
   email: string;
   firstName: string | null;
@@ -165,9 +223,10 @@ type ApiLead = {
   lists?: string[];
   customFields?: Record<string, unknown>;
   createdAt?: string;
+  lastTemplate?: string;
 };
 
-function mapLead(r: ApiLead): LeadRecord {
+export function mapLead(r: ApiLead): LeadRecord {
   const customFields: Record<string, string> = {};
   for (const [key, value] of Object.entries(r.customFields ?? {})) {
     customFields[key] = value == null ? '' : String(value);
@@ -184,6 +243,7 @@ function mapLead(r: ApiLead): LeadRecord {
     phone: r.phone ?? '',
     status,
     lists: r.lists ?? [],
+    lastTemplate: r.lastTemplate,
     customFields,
     createdAt: typeof r.createdAt === 'string' ? r.createdAt.slice(0, 10) : '',
   };
@@ -197,6 +257,7 @@ function mapSender(r: {
   fromEmail: string;
   dailyLimit: number;
   sentToday: number;
+  quota?: { used: number; remaining: number; nextSendAt: string | null };
   warmupEnabled: boolean;
   warmupDay: number;
   warmupPlanId: string | null;
@@ -215,6 +276,7 @@ function mapSender(r: {
     replyToEmail: r.fromEmail,
     dailyLimit: r.dailyLimit,
     sentToday: r.sentToday ?? 0,
+    quota: r.quota,
     warmupEnabled: Boolean(r.warmupEnabled),
     warmupDay: r.warmupDay ?? 1,
     warmupPlanId: r.warmupPlanId ?? null,
@@ -224,17 +286,19 @@ function mapSender(r: {
   };
 }
 
-function mapCampaign(r: Record<string, unknown>): CampaignRecord {
+export function mapCampaign(r: Record<string, unknown>): CampaignRecord {
   const num = (v: unknown) => (typeof v === 'number' ? v : 0);
   return {
     id: String(r.id),
     name: String(r.name ?? 'Untitled campaign'),
-    status: (['draft', 'scheduled', 'running', 'paused', 'completed', 'cancelled'].includes(
+    status: (['draft', 'scheduled', 'running', 'paused', 'completed', 'cancelled', 'waiting_for_quota', 'needs_attention'].includes(
       String(r.status),
     )
       ? String(r.status)
       : 'draft') as CampaignRecord['status'],
+    followParent: r.followParent ? String(r.followParent) : undefined,
     templateId: String(r.templateId ?? ''),
+    audienceMode: r.audienceMode === 'live' ? 'live' : r.audienceMode === 'manual' ? 'manual' : 'snapshot',
     targetAllLeads: Boolean(r.targetAllLeads),
     listIds: Array.isArray(r.listIds) ? (r.listIds as string[]) : [],
     senderIds: Array.isArray(r.senderIds) ? (r.senderIds as string[]) : [],
@@ -267,6 +331,18 @@ function mapCampaign(r: Record<string, unknown>): CampaignRecord {
   };
 }
 
+export async function loadWorkspaceContacts(signal: AbortSignal, listId?:string) {
+  const items: ApiLead[] = [];
+  let cursor: string | null = null;
+  do {
+    const query = `/leads?limit=200${listId ? `&listId=${encodeURIComponent(listId)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const page: { items: ApiLead[]; nextCursor: string | null } = await apiFetch(query, { signal });
+    items.push(...page.items);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return items.map(mapLead);
+}
+
 async function loadApiData<T>(path: string, fallback: T): Promise<T> {
   try {
     return await apiFetch<T>(path);
@@ -293,6 +369,7 @@ interface WorkspaceContextValue {
   setCampaigns: React.Dispatch<React.SetStateAction<CampaignRecord[]>>;
   replies: ReplyThreadRecord[];
   setReplies: React.Dispatch<React.SetStateAction<ReplyThreadRecord[]>>;
+  saveReplyReadState: (id: string, isRead: boolean) => Promise<void>;
   suppressions: SuppressionRecord[];
   setSuppressions: React.Dispatch<React.SetStateAction<SuppressionRecord[]>>;
   updateCampaignStatus: (id: string, status: CampaignRecord['status']) => void;
@@ -312,6 +389,34 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [templates, setTemplates] = useState<TemplateRecord[]>([]);
   const [campaigns, setCampaigns] = useState<CampaignRecord[]>([]);
   const [replies, setReplies] = useState<ReplyThreadRecord[]>([]);
+  const replyReadWrites = useRef(new Map<string, Promise<void>>());
+  const [pendingReplyReads, setPendingReplyReads] = useState<Record<string, boolean>>({});
+  const replyRefreshSequence = useRef(0);
+
+  const saveReplyReadState = (id: string, isRead: boolean) => {
+    setPendingReplyReads(pending => ({ ...pending, [id]: isRead }));
+    const previous = replyReadWrites.current.get(id) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      const saved = await apiFetch<{ isRead: boolean; readRevision: number }>(`/unibox/replies/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isRead }),
+      });
+      setReplies(rows => rows.map(row => row.id === id && saved.readRevision >= (row.readRevision ?? 0)
+        ? { ...row, isRead: saved.isRead, readRevision: saved.readRevision }
+        : row));
+    }).finally(() => {
+      if (replyReadWrites.current.get(id) === write) {
+        replyReadWrites.current.delete(id);
+        setPendingReplyReads(pending => {
+          const remaining = { ...pending };
+          delete remaining[id];
+          return remaining;
+        });
+      }
+    });
+    replyReadWrites.current.set(id, write);
+    return write;
+  };
   const [suppressions, setSuppressions] = useState<SuppressionRecord[]>([]);
 
   useEffect(() => {
@@ -319,10 +424,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     async function hydrate() {
       const [leadsRes, listsRes, sendersRes, plansRes, templatesRes, campaignsRes, repliesRes, suppRes] =
         await Promise.all([
-          loadApiData<{ items: ApiLead[] }>('/leads', { items: [] }),
+          loadApiData<{ items: ApiLead[] }>('/leads?limit=50', { items: [] }),
           loadApiData<Array<{ id: string; name: string; description: string | null }>>('/lists', []),
           loadApiData<Array<Parameters<typeof mapSender>[0]>>('/senders', []),
-          loadApiData<Array<WarmupPlanRecord>>('/warmup-plans', []),
+          loadApiData<ApiWarmupPlan[]>('/warmup-plans', []),
           loadApiData<Array<TemplateRecord>>('/templates', []),
           loadApiData<Array<Record<string, unknown>>>('/campaigns', []),
           loadApiData<ReplyThreadRecord[]>('/unibox/replies', []),
@@ -335,12 +440,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         Object.keys(lead.customFields ?? {}).forEach((key) => columns.add(key)),
       );
       const savedColumns = await loadApiData<string[] | null>("/leads/columns", null);
-      setCustomLeadColumns(savedColumns ?? [...columns]);
+      setCustomLeadColumns(normalizeContactColumns(savedColumns ?? [...columns]));
       setLists(
         listsRes.map((l) => ({ id: l.id, name: l.name, description: l.description ?? '' })),
       );
       setSenders(sendersRes.map(mapSender));
-      setWarmupPlans(plansRes);
+      setWarmupPlans(plansRes.map(mapWarmupPlan));
       setTemplates(templatesRes);
       setCampaigns(campaignsRes.map(mapCampaign));
       setReplies(repliesRes);
@@ -356,28 +461,40 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     const refreshReplies = async () => {
-      try { const rows = await apiFetch<ReplyThreadRecord[]>('/unibox/replies'); if (!cancelled) setReplies(rows); } catch { /* Keep existing messages during network errors. */ }
+      const sequence = ++replyRefreshSequence.current;
+      try {
+        const rows = await apiFetch<ReplyThreadRecord[]>('/unibox/replies');
+        if (!cancelled && sequence === replyRefreshSequence.current) {
+          setReplies(previous => {
+            const existing = new Map(previous.map(reply => [reply.id, reply]));
+            return rows.map(row => {
+              const old = existing.get(row.id);
+              return old && (old.readRevision ?? 0) > (row.readRevision ?? 0)
+                ? { ...row, isRead: old.isRead, readRevision: old.readRevision }
+                : row;
+            });
+          });
+        }
+      } catch {
+        // Keep existing messages during network errors.
+      }
     };
     const timer = setInterval(() => void refreshReplies(), 15000);
     window.addEventListener('focus', refreshReplies);
     return () => { cancelled = true; clearInterval(timer); window.removeEventListener('focus', refreshReplies); };
   }, []);
 
-  const updateCampaignStatus = (id: string, status: CampaignRecord['status']) => {
-    setCampaigns((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
-    if (apiConnected) {
-      const action =
-        status === 'paused'
-          ? 'pause'
-          : status === 'running'
-            ? 'resume'
-            : status === 'cancelled'
-              ? 'cancel'
-              : null;
-      if (action) {
-        apiFetch(`/campaigns/${id}/${action}`, { method: 'POST' }).catch(() => {});
-      }
-    }
+  const updateCampaignStatus = async (id: string, status: CampaignRecord['status']) => {
+    const current = campaigns.find(c=>c.id===id);
+    if (!current) return;
+    const action = status === 'running' ? (current.status === 'draft' ? 'launch' : 'resume')
+      : status === 'completed' ? 'complete' : status === 'paused' ? 'pause' : 'cancel';
+    if (action === 'complete' && !window.confirm('Mark this campaign complete? This permanently stops future enrollment and pending sends. Emails already being submitted may finish.')) return;
+    if (action === 'launch' && !window.confirm('Launch '+current.name+'? This starts sending to eligible contacts.')) return;
+    try {
+      await apiFetch('/campaigns/'+id+'/'+action,{method:'POST'});
+      setCampaigns(prev=>prev.map(c=>c.id===id?{...c,status}:c));
+    } catch {window.alert('Campaign status could not be changed. Refresh to see its current state.');}
   };
 
   const updateCampaignDelay = (id: string, minDelaySeconds: number) => {
@@ -430,8 +547,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         setTemplates,
         campaigns,
         setCampaigns,
-        replies,
+        replies: replies.map(reply => pendingReplyReads[reply.id] === undefined
+          ? reply
+          : { ...reply, isRead: pendingReplyReads[reply.id] }),
         setReplies,
+        saveReplyReadState,
         suppressions,
         setSuppressions,
         updateCampaignStatus,

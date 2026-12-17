@@ -57,12 +57,13 @@ export function injectTracking(html: string, opts: TrackingInjectionOptions): st
         if (targetUrl.startsWith(base) || /unsubscribe/i.test(targetUrl)) {
           return fullMatch;
         }
+        const destinationUrl = targetUrl.replace(/&amp;/gi, '&').replace(/&#0*38;/gi, '&');
         const token = signTrackingToken(
           {
             rid: opts.recipientId,
             cid: opts.campaignId,
             wid: opts.workspaceId,
-            url: targetUrl,
+            url: destinationUrl,
           },
           opts.signingSecret,
         );

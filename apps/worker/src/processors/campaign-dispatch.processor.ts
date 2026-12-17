@@ -1,93 +1,76 @@
-import { campaignRecipients, campaigns, leads, listLeads, suppressionEntries } from '@mailforge/db';
+import { campaigns } from '@mailforge/db';
 import { QUEUE_NAMES } from '@mailforge/shared';
 import { Worker, type Job } from 'bullmq';
-import { and, eq, inArray } from 'drizzle-orm';
-import { bullConnection, db, emailSendQueue } from '../config';
+import { and, eq, sql } from 'drizzle-orm';
+import { bullConnection, db } from '../config';
 
 export function createCampaignDispatchWorker() {
   return new Worker(
     QUEUE_NAMES.CAMPAIGN_DISPATCH,
     async (job: Job<{ workspaceId: string; campaignId: string }>) => {
       const { workspaceId, campaignId } = job.data;
-      const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, campaignId));
-      if (!campaign || campaign.status !== 'running') return;
+      await db.transaction(async tx => {
+        const [campaign] = await tx.select().from(campaigns).where(and(eq(campaigns.id, campaignId), eq(campaigns.workspaceId, workspaceId))).for('update');
+        if (!campaign || campaign.status !== 'running' || campaign.dispatchCompletedAt) return;
 
-      const suppressed = await db
-        .select({ pattern: suppressionEntries.pattern })
-        .from(suppressionEntries)
-        .where(eq(suppressionEntries.workspaceId, workspaceId));
-      const suppressedSet = new Set(suppressed.map((s) => s.pattern.toLowerCase()));
+        const senderPool = campaign.senderIds;
+        if (!senderPool.length) return;
+        if (!campaign.targetAllLeads && !campaign.listIds.length) return;
 
-      let targetLeads: Array<{ id: string; email: string }> = [];
-      if (campaign.targetAllLeads) {
-        targetLeads = await db
-          .select({ id: leads.id, email: leads.email })
-          .from(leads)
-          .where(and(eq(leads.workspaceId, workspaceId), eq(leads.status, 'active')));
-      } else if (campaign.listIds.length > 0) {
-        targetLeads = await db
-          .selectDistinct({ id: leads.id, email: leads.email })
-          .from(leads)
-          .innerJoin(listLeads, eq(leads.id, listLeads.leadId))
-          .where(
-            and(
-              eq(leads.workspaceId, workspaceId),
-              eq(leads.status, 'active'),
-              inArray(listLeads.listId, campaign.listIds),
-            ),
-          );
-      }
+        const maxSeqResult = await tx.execute<{ max_seq: string }>(sql`
+          SELECT coalesce(max(seq), 0)::text AS max_seq
+          FROM contact_enrollment_events
+          WHERE workspace_id = ${workspaceId}
+        `);
+        const maxSeq = Number(maxSeqResult.rows[0]?.max_seq ?? 0);
 
-      // Filter out globally suppressed emails and domains (@domain.com)
-      const eligibleLeads = targetLeads.filter((l) => {
-        const email = l.email.toLowerCase();
-        const domainPattern = `@${email.split('@')[1] ?? ''}`;
-        return !suppressedSet.has(email) && !suppressedSet.has(domainPattern);
+        const start = campaign.startedAt ?? new Date();
+        const senderArraySql = sql.join(senderPool.map(id => sql`${id}::uuid`), sql`, `);
+        const audienceFilter = campaign.targetAllLeads
+          ? sql`true`
+          : sql`EXISTS (
+              SELECT 1 FROM list_leads ll
+              JOIN lists lst ON lst.id = ll.list_id
+              WHERE ll.lead_id = l.id
+                AND lst.workspace_id = ${workspaceId}
+                AND ll.list_id IN (${sql.join(campaign.listIds.map(id => sql`${id}::uuid`), sql`, `)})
+                AND (${campaign.ownerId ?? null}::uuid IS NULL OR lst.owner_id = ${campaign.ownerId ?? null}::uuid)
+            )`;
+
+        await tx.execute(sql`
+          WITH eligible AS (
+            SELECT l.id, row_number() OVER (ORDER BY l.id) - 1 AS idx
+            FROM leads l
+            WHERE l.workspace_id = ${workspaceId}
+              AND l.status = 'active'
+              AND (${campaign.ownerId ?? null}::uuid IS NULL OR l.owner_id = ${campaign.ownerId ?? null}::uuid)
+              AND (${audienceFilter})
+              AND (${Boolean(campaign.templateId)} OR EXISTS (SELECT 1 FROM campaign_messages m WHERE m.campaign_id = ${campaignId} AND m.email = lower(l.email)))
+              AND NOT EXISTS (
+                SELECT 1 FROM suppression_entries s
+                WHERE s.workspace_id = ${workspaceId}
+                  AND s.pattern IN (lower(l.email), '@' || split_part(lower(l.email), '@', 2))
+              )
+          )
+          INSERT INTO campaign_recipients (campaign_id, lead_id, sender_id, variant_assigned, status, scheduled_send_at)
+          SELECT
+            ${campaignId}::uuid,
+            e.id,
+            (ARRAY[${senderArraySql}])[1 + (e.idx % ${senderPool.length})::int],
+            CASE WHEN (e.idx % 2) = 0 THEN 'A' ELSE 'B' END,
+            'queued',
+            ${start}::timestamptz + (e.idx * ${campaign.minDelaySeconds} * interval '1 second')
+          FROM eligible e
+          ON CONFLICT (campaign_id, lead_id) DO NOTHING
+        `);
+
+        await tx.update(campaigns).set({
+          dispatchCompletedAt: new Date(),
+          lastEnrolledEventSeq: maxSeq,
+          nextReconcileAt: null,
+          totalRecipients: sql`(SELECT count(*) FROM campaign_recipients WHERE campaign_id = ${campaignId})`,
+        }).where(and(eq(campaigns.id, campaignId), eq(campaigns.workspaceId, workspaceId)));
       });
-
-      await db
-        .update(campaigns)
-        .set({ totalRecipients: eligibleLeads.length })
-        .where(eq(campaigns.id, campaignId));
-
-      if (eligibleLeads.length === 0) {
-        await db.update(campaigns).set({status: 'completed'}).where(eq(campaigns.id, campaignId));
-        return;
-      }
-      const senderPool = campaign.senderIds;
-      if (senderPool.length === 0) return;
-
-      for (let i = 0; i < eligibleLeads.length; i++) {
-        const lead = eligibleLeads[i];
-        const senderId = senderPool[i % senderPool.length];
-        const variantAssigned = i % 2 === 0 ? 'A' : 'B';
-
-        const [recipient] = await db
-          .insert(campaignRecipients)
-          .values({
-            campaignId,
-            leadId: lead.id,
-            senderId,
-            variantAssigned,
-            status: 'queued',
-          })
-          .onConflictDoNothing()
-          .returning();
-
-        if (!recipient) continue;
-
-        const delayMs = i * campaign.minDelaySeconds * 1000;
-        await emailSendQueue.add(
-          'send-email',
-          { workspaceId, campaignId, recipientId: recipient.id },
-          {
-            jobId: `send-${campaignId}-${lead.id}`,
-            delay: delayMs,
-            attempts: 4,
-            backoff: { type: 'exponential', delay: 15_000 },
-          },
-        );
-      }
     },
     { connection: bullConnection, concurrency: 2 },
   );

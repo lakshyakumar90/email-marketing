@@ -57,6 +57,7 @@ export const CreateLeadSchema = z.object({
   company: z.string().max(200).optional().nullable(),
   website: z.string().max(300).optional().nullable(),
   phone: z.string().max(50).optional().nullable(),
+  ownerId: z.string().uuid().optional().nullable(),
   customFields: z.record(z.union([z.string(), z.number(), z.boolean(), z.null()])).default({}),
   listIds: z.array(z.string().uuid()).optional(),
 });
@@ -99,16 +100,35 @@ export type CreateTemplateDto = z.infer<typeof CreateTemplateSchema>;
 
 export const CreateCampaignSchema = z.object({
   name: z.string().min(1).max(180),
-  templateId: z.string().uuid(),
+  templateId: z.string().uuid().optional(),
+  messages: z.array(z.object({
+    email: z.string().trim().email().toLowerCase(),
+    subject: z.string().trim().min(1).max(300).regex(/^[^\r\n\x00]+$/),
+    remaining: z.array(z.object({
+      body:z.string().trim().min(1).max(8192).regex(/^[^\x00]+$/),
+      days:z.number().int().min(1).max(30),
+      opened:z.boolean()
+    })).max(4).default([]),
+    follow: z.string().trim().min(1).max(8192).regex(/^[^\x00]+$/).optional(),
+    days: z.number().int().min(1).max(30).default(3),
+    opened: z.boolean().default(false),
+    body: z.string().trim().min(1).max(8192).regex(/^[^\x00]+$/),
+  }).refine(m=>!m.remaining.length || !!m.follow,'First follow-up required')).min(1).max(10000).optional(),
   targetAllLeads: z.boolean().default(false),
+  audienceMode: z.enum(['snapshot', 'live', 'manual']).default('snapshot'),
   listIds: z.array(z.string().uuid()).default([]),
   senderIds: z.array(z.string().uuid()).min(1),
   trackOpens: z.boolean().default(true),
   trackClicks: z.boolean().default(true),
   enableHoneypot: z.boolean().default(true),
-  minDelaySeconds: z.number().int().min(0).max(3600).default(30),
+  minDelaySeconds: z.number().int().min(5).max(3600).default(5),
   scheduledAt: z.string().datetime().optional().nullable(),
-});
+}).refine(c => c.trackOpens || !c.messages?.some(m=>m.follow && (m.opened || m.remaining.some(step=>step.opened))), 'Enable open tracking for open conditions')
+  .refine(c => Boolean(c.templateId) !== Boolean(c.messages), 'Choose exactly one message mode')
+  .refine(c => !c.messages || (c.audienceMode !== 'live' && new Set(c.messages.map(m => m.email)).size === c.messages.length),
+    'Custom campaigns require unique addresses and a fixed audience')
+  .refine(c => c.audienceMode !== 'manual' || (!!c.messages && c.targetAllLeads && c.listIds.length === 0),
+    'Manual recipients are only supported for fixed custom campaigns');
 export type CreateCampaignDto = z.infer<typeof CreateCampaignSchema>;
 
 export const CursorPaginationSchema = z.object({

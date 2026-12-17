@@ -1,41 +1,49 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
   BadRequestException,
   Body,
   ConflictException,
   Controller,
   Get,
+  ForbiddenException,
+  Req,
+  Res,
+  ServiceUnavailableException,
   Injectable,
   Module,
+  NotFoundException,
+  Param,
+  Patch,
   Post,
-  Req,
   UnauthorizedException,
 } from '@nestjs/common';
 import { users, workspaces } from '@mailforge/db';
-import { eq } from 'drizzle-orm';
+import type { Request, Response } from 'express';
+import { and, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { InfraService } from '../common/infra.module';
-import { parseWithZod } from '../common/request.utils';
+import { sendIdentityLink } from '../common/identity-email';
+import { createIdentityAuth, provisionVerifiedCredential } from '../common/identity-auth';
+import { parseWithZod, WorkspaceId, WorkspaceUserId, WorkspaceMemberParam, type WorkspaceMember } from '../common/request.utils';
 
-const RegisterSchema = z.object({
-  name: z.string().min(2).max(120),
-  workspaceName: z.string().min(2).max(120),
-  email: z.string().email().transform((v) => v.trim().toLowerCase()),
-  password: z.string().min(8).max(128),
-});
+const InvitationSchema = z.object({
+  email: z.string().trim().email().transform(email => email.toLowerCase()),
+  role: z.enum(['executive']),
+}).strict();
+const AcceptInvitationSchema = z.object({
+  token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  name: z.string().trim().min(2).max(120),
+  password: z.string().min(14).max(128),
+}).strict();
+
+function hashToken(token: string) {
+  return createHash('sha256').update(token).digest('hex');
+}
 
 const LoginSchema = z.object({
   email: z.string().email().transform((v) => v.trim().toLowerCase()),
   password: z.string().min(1),
 });
-
-export interface JwtPayload {
-  sub: string;
-  wid: string;
-  email: string;
-  role: string;
-  exp: number;
-}
 
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString('hex');
@@ -51,108 +59,191 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return derived.length === stored.length && timingSafeEqual(derived, stored);
 }
 
-export function signJwt(payload: Omit<JwtPayload, 'exp'>, secret: string, ttlSeconds = 86_400 * 7): string {
-  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const fullPayload: JwtPayload = {
-    ...payload,
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
-  };
-  const body = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
-  const sig = createHmac('sha256', secret).update(`${header}.${body}`).digest('base64url');
-  return `${header}.${body}.${sig}`;
-}
-
-export function verifyJwt(token: string, secret: string): JwtPayload | null {
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const [header, body, sig] = parts;
-  const expected = createHmac('sha256', secret).update(`${header}.${body}`).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as JwtPayload;
-    if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
 @Injectable()
 export class AuthService {
-  private readonly jwtSecret = process.env.JWT_SECRET ?? 'mailforge-dev-jwt-secret-change-me';
-
   constructor(private readonly infra: InfraService) {}
 
-  async register(rawBody: unknown) {
-    const dto = parseWithZod(RegisterSchema, rawBody);
-    const [existing] = await this.infra.db
-      .select({ id: users.id })
-      .from(users)
-      .where(eq(users.email, dto.email));
-    if (existing) throw new ConflictException('Email is already registered');
+  private identity?: ReturnType<typeof createIdentityAuth>;
 
-    const slug = `${dto.workspaceName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${randomBytes(3).toString('hex')}`;
-    const [ws] = await this.infra.db
-      .insert(workspaces)
-      .values({ name: dto.workspaceName, slug })
-      .returning();
-
-    const [user] = await this.infra.db
-      .insert(users)
-      .values({
-        workspaceId: ws.id,
-        email: dto.email,
-        name: dto.name,
-        passwordHash: hashPassword(dto.password),
-        role: 'owner',
-      })
-      .returning({
-        id: users.id,
-        workspaceId: users.workspaceId,
-        email: users.email,
-        name: users.name,
-        role: users.role,
-      });
-
-    const token = signJwt(
-      { sub: user.id, wid: user.workspaceId, email: user.email, role: user.role },
-      this.jwtSecret,
-    );
-    return { token, user, workspace: ws };
+  private get auth() {
+    const secret = process.env.BETTER_AUTH_SECRET ?? process.env.JWT_SECRET;
+    if (!secret || secret.length < 32 || secret === 'replace-with-strong-64-char-jwt-secret-in-production') {
+      throw new ServiceUnavailableException('Configure a strong BETTER_AUTH_SECRET');
+    }
+    return this.identity ??= createIdentityAuth(this.infra.pool, secret, process.env.WEB_URL ?? 'http://localhost:5173');
   }
 
-  async login(rawBody: unknown) {
+  private async activeMember(identityId: string) {
+    const [member] = await this.infra.db.select().from(users).where(eq(users.authUserId, identityId));
+    if (!member || member.disabledAt) throw new UnauthorizedException('Workspace membership required');
+    if (!['admin', 'owner', 'executive'].includes(member.role)) throw new ForbiddenException('Membership role is unavailable');
+    return { id: member.id, workspaceId: member.workspaceId, email: member.email, name: member.name, role: member.role };
+  }
+
+  async resolveMember(cookie: string) {
+    const auth = await this.auth;
+    const session = await auth.api.getSession({ headers: new Headers({ cookie }) });
+    if (!session?.user.emailVerified) throw new UnauthorizedException('Sign in required');
+    return this.activeMember(session.user.id);
+  }
+
+  async login(rawBody: unknown, origin?: string) {
     const dto = parseWithZod(LoginSchema, rawBody);
-    const [user] = await this.infra.db.select().from(users).where(eq(users.email, dto.email));
-    if (!user || !verifyPassword(dto.password, user.passwordHash)) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-
-    const token = signJwt(
-      { sub: user.id, wid: user.workspaceId, email: user.email, role: user.role },
-      this.jwtSecret,
-    );
-    return {
-      token,
-      user: {
-        id: user.id,
-        workspaceId: user.workspaceId,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-      },
-    };
+    const [candidate] = await this.infra.db.select({ id: users.authUserId }).from(users)
+      .where(and(eq(users.email, dto.email), isNull(users.disabledAt)));
+    if (!candidate?.id) throw new UnauthorizedException('Invalid email or password');
+    const auth = await this.auth;
+    const result = await auth.api.signInEmail({
+      body: dto,
+      headers: origin ? new Headers({ origin }) : undefined,
+      asResponse: true,
+    });
+    if (!result.ok) throw new UnauthorizedException('Invalid email or password');
+    const { user } = await result.json() as { user: { id: string } };
+    return { member: await this.activeMember(user.id), cookies: result.headers.getSetCookie() };
   }
 
-  verifyAuthHeader(authHeader?: string): JwtPayload {
-    if (!authHeader?.startsWith('Bearer ')) {
-      throw new BadRequestException('Missing Bearer token');
+  async invite(workspaceId: string, actorId: string, rawBody: unknown) {
+    const invitation = parseWithZod(InvitationSchema, rawBody);
+    const [existing] = await this.infra.db.select({ id: users.id }).from(users).where(eq(users.email, invitation.email));
+    if (existing) throw new ConflictException('Address cannot be invited');
+
+    const token = randomBytes(32).toString('base64url');
+    const digest = hashToken(token);
+    await this.infra.pool.query(`
+      INSERT INTO workspace_invitations (token_hash, workspace_id, email, role, created_by)
+      VALUES ($1, $2, $3, $4, $5)
+    `, [digest, workspaceId, invitation.email, invitation.role, actorId]);
+    try {
+      await sendIdentityLink({
+        email: invitation.email,
+        origin: process.env.WEB_URL ?? 'http://localhost:5173',
+        purpose: 'invite',
+        token,
+      });
+    } catch {
+      await this.infra.pool.query('DELETE FROM workspace_invitations WHERE token_hash = $1', [digest]);
+      throw new ServiceUnavailableException('Invitation delivery failed');
     }
-    const payload = verifyJwt(authHeader.slice(7), this.jwtSecret);
-    if (!payload) throw new UnauthorizedException('Invalid or expired token');
-    return payload;
+    return { ok: true };
+  }
+
+  async acceptInvitation(rawBody: unknown) {
+    const input = parseWithZod(AcceptInvitationSchema, rawBody);
+    return this.infra.db.transaction(async tx => {
+      const { rows: [invitation] } = await tx.execute<{ email: string; role: 'executive'; workspace_id: string }>(sql`
+        UPDATE workspace_invitations SET accepted_at = now()
+        WHERE token_hash = ${hashToken(input.token)} AND role = 'executive' AND accepted_at IS NULL AND expires_at > now()
+        RETURNING email, role, workspace_id
+      `);
+      if (!invitation) throw new BadRequestException('Invitation is invalid or expired');
+      const [member] = await tx.insert(users).values({
+        email: invitation.email,
+        name: input.name,
+        workspaceId: invitation.workspace_id,
+        role: invitation.role,
+        passwordHash: '',
+      }).onConflictDoNothing().returning();
+      if (!member) throw new ConflictException('Address cannot be registered');
+      await provisionVerifiedCredential(tx, member, input.password);
+      return { email: member.email };
+    });
+  }
+
+  async createExecutive(workspaceId: string, rawBody: unknown) {
+    const { password, role, ...input } = parseWithZod(z.object({
+      email: z.string().trim().max(254).email().toLowerCase(),
+      name: z.string().trim().min(2).max(120),
+      role: z.enum(['executive']).default('executive'),
+      password: z.string().min(14).max(128).optional(),
+    }).strict(), rawBody);
+    const initialPassword = password ?? randomBytes(24).toString('base64url');
+    return this.infra.db.transaction(async tx => {
+      const [member] = await tx.insert(users).values({
+        workspaceId, ...input, role, passwordHash: '',
+      }).onConflictDoNothing().returning();
+      if (!member) throw new ConflictException('Address is already registered');
+      await provisionVerifiedCredential(tx, member, initialPassword);
+      return { id: member.id, email: member.email, name: member.name, role: member.role, initialPassword };
+    });
+  }
+
+  async resetExecutivePassword(workspaceId: string, id: string, rawBody: unknown) {
+    const { password } = parseWithZod(z.object({ password: z.string().min(14).max(128).optional() }).strict(), rawBody ?? {});
+    const initialPassword = password ?? randomBytes(24).toString('base64url');
+    const { hashPassword } = await import('better-auth/crypto');
+    const passwordHash = await hashPassword(initialPassword);
+    return this.infra.db.transaction(async tx => {
+      const [member] = await tx.select().from(users).where(and(
+        eq(users.workspaceId, workspaceId), eq(users.id, id), inArray(users.role, ['executive']),
+      )).for('update');
+      if (!member?.authUserId) throw new NotFoundException('Member account not found');
+      const result = await tx.execute(sql`
+        UPDATE auth_accounts SET password = ${passwordHash}, "updatedAt" = now()
+        WHERE "userId" = ${member.authUserId} AND "providerId" = 'credential'
+        RETURNING id
+      `);
+      if (!result.rows.length) throw new NotFoundException('Member password is unavailable');
+      await tx.execute(sql`DELETE FROM auth_sessions WHERE "userId" = ${member.authUserId}`);
+      return { email: member.email, initialPassword };
+    });
+  }
+
+  async hasExecutive(workspaceId: string, id: string) {
+    const [row] = await this.infra.db.select({id: users.id}).from(users)
+      .where(and(eq(users.workspaceId, workspaceId), eq(users.id, id), eq(users.role, 'executive')));
+    return Boolean(row);
+  }
+
+  listMembers(workspaceId: string) {
+    return this.infra.db.select({
+      id: users.id, name: users.name, email: users.email, role: users.role, disabledAt: users.disabledAt,
+    }).from(users).where(and(eq(users.workspaceId, workspaceId), inArray(users.role, ['admin', 'owner', 'executive']))).orderBy(users.name, users.id);
+  }
+
+  async setMemberDisabled(workspaceId: string, memberId: string, disabled: boolean) {
+    return this.infra.db.transaction(async tx => {
+      await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for('update');
+      const scope = and(eq(users.workspaceId, workspaceId), eq(users.id, memberId));
+      const [member] = await tx.select().from(users).where(scope).for('update');
+      if (!member) throw new NotFoundException('Member not found');
+      if (disabled && !member.disabledAt && ['owner', 'admin'].includes(member.role)) {
+        const [remaining] = await tx.select({ id: users.id }).from(users).where(and(
+          eq(users.workspaceId, workspaceId), ne(users.id, memberId), isNull(users.disabledAt),
+          inArray(users.role, ['owner', 'admin']), isNotNull(users.authUserId),
+        )).limit(1);
+        if (!remaining) throw new ConflictException('The last active administrator cannot be disabled');
+      }
+      await tx.update(users).set({ disabledAt: disabled ? new Date() : null }).where(scope);
+      if (disabled && member.authUserId) {
+        await tx.execute(sql`DELETE FROM auth_sessions WHERE "userId" = ${member.authUserId}`);
+      }
+      return { id: memberId, disabled };
+    });
+  }
+
+  async requestPasswordReset(rawBody: unknown) {
+    const body = parseWithZod(z.object({ email: z.string().trim().email().toLowerCase() }).strict(), rawBody);
+    const auth = await this.auth;
+    await auth.api.requestPasswordReset({ body });
+    return { ok: true };
+  }
+
+  async resetPassword(rawBody: unknown) {
+    const body = parseWithZod(z.object({
+      token: z.string().min(1).max(256),
+      newPassword: z.string().min(14).max(128),
+    }).strict(), rawBody);
+    const auth = await this.auth;
+    const reset = await auth.api.resetPassword({ body, asResponse: true });
+    if (!reset.ok) throw new BadRequestException('Reset link is invalid or expired');
+    return { ok: true };
+  }
+
+  async logout(cookie: string) {
+    const auth = await this.auth;
+    const result = await auth.api.signOut({ headers: new Headers({ cookie }), asResponse: true });
+    return result.headers.getSetCookie();
   }
 }
 
@@ -160,19 +251,67 @@ export class AuthService {
 export class AuthController {
   constructor(private readonly service: AuthService) {}
 
-  @Post('register')
-  register(@Body() body: unknown) {
-    return this.service.register(body);
+  @Post('login')
+  async login(@Body() body: unknown, @Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    const { member, cookies } = await this.service.login(body, request.get('origin'));
+    response.setHeader('Set-Cookie', cookies);
+    return member;
   }
 
-  @Post('login')
-  login(@Body() body: unknown) {
-    return this.service.login(body);
+  @Get('members')
+  members(@WorkspaceId() workspaceId: string) {
+    return this.service.listMembers(workspaceId);
+  }
+
+  @Post('members')
+  createExecutive(@WorkspaceId() workspaceId: string, @Body() body: unknown, @Res({ passthrough: true }) response: Response) {
+    response.setHeader('Cache-Control', 'no-store');
+    return this.service.createExecutive(workspaceId, body);
+  }
+
+  @Post('members/:id/reset-password')
+  resetExecutivePassword(@WorkspaceId() workspaceId: string, @Param('id') id: string, @Body() body: unknown, @Res({ passthrough: true }) response: Response) {
+    response.setHeader('Cache-Control', 'no-store');
+    return this.service.resetExecutivePassword(workspaceId, parseWithZod(z.string().uuid(), id), body);
+  }
+
+  @Patch('members/:id')
+  updateMember(@WorkspaceId() workspaceId: string, @Param('id') id: string, @Body() body: unknown) {
+    const memberId = parseWithZod(z.string().uuid(), id);
+    const { disabled } = parseWithZod(z.object({ disabled: z.boolean() }).strict(), body);
+    return this.service.setMemberDisabled(workspaceId, memberId, disabled);
+  }
+
+  @Post('invitations')
+  invite(@WorkspaceId() workspaceId: string, @WorkspaceUserId() actorId: string, @Body() body: unknown) {
+    return this.service.invite(workspaceId, actorId, body);
+  }
+
+  @Post('accept-invitation')
+  acceptInvitation(@Body() body: unknown) {
+    return this.service.acceptInvitation(body);
+  }
+
+  @Post('request-password-reset')
+  requestPasswordReset(@Body() body: unknown) {
+    return this.service.requestPasswordReset(body);
+  }
+
+  @Post('reset-password')
+  resetPassword(@Body() body: unknown) {
+    return this.service.resetPassword(body);
+  }
+
+  @Post('logout')
+  async logout(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    const cookies = await this.service.logout(request.headers.cookie ?? '');
+    response.setHeader('Set-Cookie', cookies);
+    return { ok: true };
   }
 
   @Get('me')
-  me(@Req() req: { headers: Record<string, string | undefined> }) {
-    return this.service.verifyAuthHeader(req.headers.authorization);
+  me(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return { id: member.id, role: member.role };
   }
 }
 

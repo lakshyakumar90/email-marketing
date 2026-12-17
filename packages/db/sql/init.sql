@@ -142,6 +142,8 @@ CREATE TABLE IF NOT EXISTS campaign_recipients (
 );
 
 CREATE INDEX IF NOT EXISTS campaign_recipients_message_id_idx ON campaign_recipients (message_id_header);
+CREATE INDEX IF NOT EXISTS campaign_recipients_lead_sent_idx
+  ON campaign_recipients (lead_id, sent_at DESC, id DESC) WHERE sent_at IS NOT NULL;
 
 -- Monthly partitioned high-volume tracking_events table (1M+ sends = 3M-5M+ events/mo)
 CREATE TABLE IF NOT EXISTS tracking_events (

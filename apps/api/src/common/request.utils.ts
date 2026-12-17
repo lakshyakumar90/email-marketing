@@ -1,17 +1,25 @@
-import { BadRequestException, createParamDecorator, type ExecutionContext } from '@nestjs/common';
+import { BadRequestException, UnauthorizedException, createParamDecorator, type ExecutionContext } from '@nestjs/common';
 import type { z, ZodTypeAny } from 'zod';
 
-/**
- * Extracts active workspace ID from authenticated JWT/header context.
- */
-export const WorkspaceId = createParamDecorator((_data: unknown, ctx: ExecutionContext): string => {
-  const req = ctx.switchToHttp().getRequest<{ headers: Record<string, string | undefined> }>();
-  const wsId = req.headers['x-workspace-id'] ?? process.env.DEFAULT_WORKSPACE_ID;
-  if (!wsId) {
-    throw new BadRequestException('Missing x-workspace-id header');
-  }
-  return wsId;
-});
+export type WorkspaceMember = { id: string; workspaceId: string; role: string; selectedExecutiveId?: string };
+
+function getWorkspaceUser(ctx: ExecutionContext): WorkspaceMember {
+  const { workspaceUser } = ctx.switchToHttp().getRequest<{ workspaceUser?: WorkspaceMember }>();
+  if (!workspaceUser) throw new UnauthorizedException('Sign in required');
+  return workspaceUser;
+}
+
+export const WorkspaceId = createParamDecorator((_data: unknown, ctx: ExecutionContext) =>
+  getWorkspaceUser(ctx).workspaceId,
+);
+
+export const WorkspaceMemberParam = createParamDecorator((_data: unknown, ctx: ExecutionContext) =>
+  getWorkspaceUser(ctx),
+);
+
+export const WorkspaceUserId = createParamDecorator((_data: unknown, ctx: ExecutionContext) =>
+  getWorkspaceUser(ctx).id,
+);
 
 export function parseWithZod<T extends ZodTypeAny>(schema: T, input: unknown): z.output<T> {
   const parsed = schema.safeParse(input);

@@ -61,6 +61,8 @@ import { apiFetch } from '../lib/api';
 import {
   DEFAULT_UNSUBSCRIBE_FOOTER,
   useWorkspace,
+  mapLead,
+  type ApiLead,
   type LeadRecord,
   type TemplateRecord,
 } from '../lib/store';
@@ -152,7 +154,31 @@ export function TemplateStudioView() {
   const [html, setHtml] = useState(activeTemplate?.htmlContent ?? '');
   const [mode, setMode] = useState<'document' | 'code' | 'preview'>('document');
   const [includeUnsubscribe, setIncludeUnsubscribe] = useState(true);
-  const [previewLeadId, setPreviewLeadId] = useState<string>(leads[0]?.id ?? '');
+  const [selectedPreviewContact, setSelectedPreviewContact] = useState<LeadRecord>();
+  const [previewSearch, setPreviewSearch] = useState('');
+  const [previewResults, setPreviewResults] = useState<LeadRecord[]>([]);
+  const [previewSearchStatus, setPreviewSearchStatus] = useState('');
+  useEffect(() => {
+    const search = previewSearch.trim();
+    if (mode !== 'preview' || !search) return;
+    const controller = new AbortController();
+    setPreviewResults([]);
+    setPreviewSearchStatus('Searching…');
+    const timer = setTimeout(async () => {
+      try {
+        const results = await apiFetch<{ items: ApiLead[] }>(
+          `/leads?limit=50&search=${encodeURIComponent(search)}`, { signal: controller.signal },
+        );
+        if (!controller.signal.aborted) {
+          setPreviewResults(results.items.map(mapLead));
+          setPreviewSearchStatus(results.items.length ? '' : 'No matching contacts.');
+        }
+      } catch {
+        if (!controller.signal.aborted) setPreviewSearchStatus('Could not search contacts.');
+      }
+    }, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [mode, previewSearch]);
   const [previewDark, setPreviewDark] = useState(false);
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [isDraggingImage, setIsDraggingImage] = useState(false);
@@ -513,10 +539,11 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`;
     setTimeout(() => setCopiedCode(false), 1800);
   };
 
-  const previewLead = useMemo(
-    () => leads.find((l) => l.id === previewLeadId) ?? leads[0],
-    [leads, previewLeadId],
-  );
+  const previewLead = selectedPreviewContact ?? leads[0];
+  const previewOptions = previewSearch.trim() ? previewResults : leads;
+  const previewContacts = previewLead && !previewOptions.some(contact => contact.id === previewLead.id)
+    ? [previewLead, ...previewOptions]
+    : previewOptions;
 
   const renderedPreview = useMemo(
     () => renderPreviewHtml(ensureUnsubscribeInHtml(html, includeUnsubscribe), previewLead),
@@ -966,14 +993,17 @@ ${DEFAULT_UNSUBSCRIBE_FOOTER}`;
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-5 py-2.5">
             <div className="flex items-center gap-2.5">
-              <Label className="text-xs text-muted-foreground">Preview as Lead:</Label>
+              <Label className="text-xs text-muted-foreground">Preview as Contact:</Label>
+              <Input aria-label="Search preview contacts" placeholder="Search contacts…" maxLength={200}
+                className="h-8 w-40 text-xs" value={previewSearch} onChange={event => setPreviewSearch(event.target.value)} />
+              {previewSearch.trim() && previewSearchStatus && <span role="status" className="text-xs">{previewSearchStatus}</span>}
               <div className="w-64">
-                <Select value={previewLeadId} onValueChange={setPreviewLeadId}>
+                <Select value={previewLead?.id ?? ''} onValueChange={id => setSelectedPreviewContact(previewContacts.find(contact => contact.id === id))}>
                   <SelectTrigger className="h-8 text-xs">
-                    <SelectValue placeholder="Choose lead" />
+                    <SelectValue placeholder="Choose contact" />
                   </SelectTrigger>
                   <SelectContent>
-                    {leads.map((l) => (
+                    {previewContacts.map((l) => (
                       <SelectItem key={l.id} value={l.id}>
                         {l.firstName} {l.lastName} ({l.company || l.email})
                       </SelectItem>

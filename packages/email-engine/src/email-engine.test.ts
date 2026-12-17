@@ -112,6 +112,16 @@ describe('@mailforge/email-engine tracking injection & bot classifier', () => {
     expect(payload?.url).toBe('https://example.com/pricing');
   });
 
+  it('preserves query parameters in HTML-escaped custom links', () => {
+    const tracked = injectTracking('<a href="https://example.com/page?a=1&amp;b=two">Visit</a>', {
+      trackingBaseUrl: 'https://track.mailforge.dev', signingSecret: secret,
+      recipientId: 'rec-2', campaignId: 'camp-2', workspaceId: 'ws-2',
+      trackOpens: false, trackClicks: true, enableHoneypot: false,
+    });
+    const token = tracked.match(/\/t\/c\/([^"']+)/)?.[1];
+    expect(token && verifyTrackingToken(token, secret)?.url).toBe('https://example.com/page?a=1&b=two');
+  });
+
   it('flags honeypot clicks, sub-5s bursts, Microsoft Safe Links, and Apple MPP proxies', () => {
     const deliveredAt = new Date('2026-11-28T10:00:00.000Z');
     const hp = classifyTrackingEvent({

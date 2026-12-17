@@ -14,7 +14,7 @@
     "@mailforge/db": "*",
     "@mailforge/email-engine": "*",
     "@mailforge/shared": "*",
-    "drizzle-orm": "^0.36.4",
+    "drizzle-orm": "^0.45.4",
     "ioredis": "^5.4.1"
   },
   "devDependencies": {

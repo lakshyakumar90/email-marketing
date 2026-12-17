@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import { isBuiltInContactColumn, normalizeContactColumns } from '../../../../packages/shared/src/csv';
+import React, { useEffect, useState } from 'react';
 import {
   Columns3,
   Download,
@@ -38,13 +39,13 @@ import {
   TableHeader,
   TableRow,
 } from '../components/ui';
-import { apiFetch } from '../lib/api';
-import { useWorkspace, type LeadRecord } from '../lib/store';
+import { apiFetch, scopedPath, viewUser } from '../lib/api';
+import { contactName, mapLead, useWorkspace, type ApiLead, type LeadRecord } from '../lib/store';
+
+const builtInColumns = ['Contact', 'Email', 'Company', 'Website', 'Phone', 'List Assignment', 'Last Template', 'Status', 'Edit'];
 
 export function LeadsListsView() {
   const {
-    leads,
-    setLeads,
     customLeadColumns,
     setCustomLeadColumns,
     lists,
@@ -53,17 +54,23 @@ export function LeadsListsView() {
   } = useWorkspace();
 
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 200);
+    return () => clearTimeout(timer);
+  }, [search]);
   const [listFilter, setListFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [ownerFilter, setOwnerFilter] = useState<string>('all');
+  const [owners, setOwners] = useState<Array<{ id: string; name: string; email: string; role: string }>>([]);
   const [templateFilter, setTemplateFilter] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  // Add / Edit Lead Dialog
+  // Add / Edit Contact Dialog
   const [leadModalOpen, setLeadModalOpen] = useState(false);
   const [editingLeadId, setEditingLeadId] = useState<string | null>(null);
   const [email, setEmail] = useState('');
-  const [firstName, setFirstName] = useState('');
-  const [lastName, setLastName] = useState('');
+  const [name, setName] = useState('');
   const [company, setCompany] = useState('');
   const [website, setWebsite] = useState('');
   const [phone, setPhone] = useState('');
@@ -73,6 +80,7 @@ export function LeadsListsView() {
   // Custom Columns Manager Dialog
   const [columnsModalOpen, setColumnsModalOpen] = useState(false);
   const [newColumnName, setNewColumnName] = useState('');
+  const [columnError, setColumnError] = useState('');
 
   // Add List Dialog
   const [listModalOpen, setListModalOpen] = useState(false);
@@ -82,56 +90,143 @@ export function LeadsListsView() {
   // Bulk Assign
   const [assignListTarget, setAssignListTarget] = useState<string>('');
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [ownershipOpen, setOwnershipOpen] = useState(false);
+  const [ownershipMembers, setOwnershipMembers] = useState<Array<{ id: string; name: string; email: string; disabledAt: string | null }>>([]);
+  const [newOwner, setNewOwner] = useState('admin-only');
+  const [ownershipList, setOwnershipList] = useState('none');
+  const [ownershipStatus, setOwnershipStatus] = useState('');
+  const [ownershipBusy, setOwnershipBusy] = useState(false);
 
-  const filteredLeads = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return leads.filter((lead) => {
-      if (listFilter === 'unassigned' && lead.lists.length > 0) return false;
-      if (listFilter !== 'all' && listFilter !== 'unassigned' && !lead.lists.includes(listFilter)) {
-        return false;
+  function openOwnership() {
+    setOwnershipOpen(true);
+    setOwnershipStatus('');
+    void apiFetch<typeof ownershipMembers>('/auth/members').then(setOwnershipMembers,
+      () => setOwnershipStatus('Could not load workspace members.'));
+  }
+
+  async function assignOwner() {
+    setOwnershipBusy(true);
+    setOwnershipStatus('');
+    try {
+      const result = await apiFetch<{ assigned: number }>('/leads/assign', {
+        method: 'POST',
+        body: JSON.stringify({
+          leadIds: [...selectedIds],
+          ownerId: newOwner === 'admin-only' ? null : newOwner,
+          listId: ownershipList === 'none' ? undefined : ownershipList,
+        }),
+      });
+      setOwnershipStatus(`Assigned ${result.assigned} prospect(s).`);
+      setSelectedIds(new Set());
+    } catch (error) {
+      setOwnershipStatus(error instanceof Error ? error.message : 'Could not assign prospects.');
+    } finally {
+      setOwnershipBusy(false);
+    }
+  }
+
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportList, setExportList] = useState('all');
+  const [csvOpen, setCsvOpen] = useState(false);
+  const [csvList, setCsvList] = useState('none');
+  const [csvPreview, setCsvPreview] = useState<{ importId: string; checksum: string; total: number; eligible: number; skipped: number }>();
+  const [csvJob, setCsvJob] = useState('');
+  const [csvBusy, setCsvBusy] = useState(false);
+  const [csvError, setCsvError] = useState('');
+  const [csvProgress, setCsvProgress] = useState(0);
+  const [csvResult, setCsvResult] = useState<{ imported: number; skipped: number; verificationPending?: number }>();
+
+  useEffect(() => {
+    if (!csvJob || csvResult) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const result = await apiFetch<{ status: string; progress?: { processed?: number }; result: typeof csvResult }>(
+          `/leads/import/csv/${csvJob}`,
+        );
+        if (cancelled) return;
+        setCsvProgress(result.progress?.processed ?? 0);
+        if (result.status === 'completed' && result.result) {
+          setCsvResult(result.result);
+          void apiFetch<string[] | null>('/leads/columns').then(columns => {
+            if (columns) setCustomLeadColumns(normalizeContactColumns(columns));
+          }, () => {});
+        }
+        else if (result.status === 'failed') setCsvError('Import failed.');
+        else timer = setTimeout(() => void poll(), 1000);
+      } catch {
+        if (!cancelled) setCsvError('Could not check import progress.');
       }
-      if (statusFilter !== 'all' && lead.status !== statusFilter) return false;
-      if (templateFilter !== 'all' && (lead.lastTemplate ?? '') !== templateFilter) return false;
+    }
+    void poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [csvJob, csvResult, setCustomLeadColumns]);
 
-      if (!q) return true;
-      const haystack = [
-        lead.email,
-        lead.firstName,
-        lead.lastName,
-        lead.company,
-        lead.website,
-        lead.phone,
-        lead.status,
-        lead.lastTemplate ?? '',
-        ...Object.values(lead.customFields ?? {}),
-        lead.lists.length === 0 ? 'unassigned global' : lead.lists.join(' '),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [leads, search, listFilter, statusFilter, templateFilter]);
+  const [leads, setLeads] = useState<LeadRecord[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingContacts, setLoadingContacts] = useState(true);
+  const [contactsError, setContactsError] = useState('');
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    void apiFetch<Array<{ id: string; name: string; email: string; role: string }>>('/leads/owners').then(setOwners, () => {});
+  }, []);
+  const listId = lists.find(list => list.name === listFilter)?.id;
+  const filters = new URLSearchParams({ limit: '50' });
+  if (debouncedSearch) filters.set('search', debouncedSearch);
+  if (listId) filters.set('listId', listId);
+  if (listFilter === 'unassigned') filters.set('unassigned', 'true');
+  if (statusFilter !== 'all') filters.set('status', statusFilter);
+  if (ownerFilter !== 'all') filters.set('ownerId', ownerFilter);
+  if (templateFilter !== 'all') filters.set('template', templateFilter);
+  const filterKey = filters.toString();
+  const [pagination, setPagination] = useState<{ key: string; cursors: string[] }>({ key: '', cursors: [] });
+  const cursors = pagination.key === filterKey ? pagination.cursors : [];
+  const cursor = cursors.at(-1);
 
-  const unassignedCount = leads.filter((l) => l.lists.length === 0).length;
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoadingContacts(true);
+    setContactsError('');
+    setSelectedIds(new Set());
+    async function loadPage() {
+      const query = new URLSearchParams(filterKey);
+      if (cursor) query.set('cursor', cursor);
+      try {
+        const page = await apiFetch<{ items: ApiLead[]; nextCursor: string | null }>(`/leads?${query}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setLeads(page.items.map(mapLead));
+        setNextCursor(page.nextCursor);
+      } catch {
+        if (!controller.signal.aborted) setContactsError('Could not load contacts.');
+      } finally {
+        if (!controller.signal.aborted) setLoadingContacts(false);
+      }
+    }
+    void loadPage();
+    return () => controller.abort();
+  }, [filterKey, cursor, revision, csvResult]);
+
+  const filteredLeads = loadingContacts || contactsError ? [] : leads;
   const hasActiveFilters =
     search.trim() !== '' ||
     listFilter !== 'all' ||
     statusFilter !== 'all' ||
+    ownerFilter !== 'all' ||
     templateFilter !== 'all';
 
   const resetFilters = () => {
     setSearch('');
     setListFilter('all');
     setStatusFilter('all');
+    setOwnerFilter('all');
     setTemplateFilter('all');
   };
 
   const openAddLead = () => {
     setEditingLeadId(null);
     setEmail('');
-    setFirstName('');
-    setLastName('');
+    setName('');
     setCompany('');
     setWebsite('');
     setPhone('');
@@ -143,8 +238,7 @@ export function LeadsListsView() {
   const openEditLead = (lead: LeadRecord) => {
     setEditingLeadId(lead.id);
     setEmail(lead.email);
-    setFirstName(lead.firstName);
-    setLastName(lead.lastName);
+    setName(contactName(lead));
     setCompany(lead.company);
     setWebsite(lead.website);
     setPhone(lead.phone);
@@ -158,11 +252,19 @@ export function LeadsListsView() {
     const cleaned = email.trim().toLowerCase();
     if (!cleaned || !cleaned.includes('@')) return;
 
-    const cleanedCustom: Record<string, string> = {};
+    const cleanedCustom: Record<string, string> = { ...customValues };
     for (const col of customLeadColumns) {
       if (customValues[col]?.trim()) {
         cleanedCustom[col] = customValues[col].trim();
-      }
+      } else delete cleanedCustom[col];
+    }
+    const previous = leads.find(lead => lead.id === editingLeadId);
+    const [givenName = '', ...remainingNames] = name.trim().split(/\s+/);
+    const firstName = previous && contactName(previous) === name.trim() ? previous.firstName : givenName;
+    const lastName = previous && contactName(previous) === name.trim() ? previous.lastName : remainingNames.join(' ');
+    if (cleanedCustom.full_name !== undefined) {
+      if (name.trim()) cleanedCustom.full_name = name.trim();
+      else delete cleanedCustom.full_name;
     }
     const listIds =
       targetListMode === 'unassigned'
@@ -180,28 +282,11 @@ export function LeadsListsView() {
     };
 
     try {
-      const saved = await apiFetch<{ id: string; createdAt: string }>(
+      await apiFetch(
         editingLeadId ? `/leads/${editingLeadId}` : '/leads',
         { method: editingLeadId ? 'PATCH' : 'POST', body: JSON.stringify(payload) },
       );
-      const record: LeadRecord = {
-        id: saved.id,
-        email: cleaned,
-        firstName: firstName.trim(),
-        lastName: lastName.trim(),
-        company: company.trim(),
-        website: website.trim(),
-        phone: phone.trim(),
-        status: 'active',
-        lists: targetListMode === 'unassigned' ? [] : [targetListMode],
-        customFields: cleanedCustom,
-        createdAt: String(saved.createdAt ?? '').slice(0, 10),
-      };
-      if (editingLeadId) {
-        setLeads((prev) => prev.map((l) => (l.id === editingLeadId ? record : l)));
-      } else {
-        setLeads((prev) => [record, ...prev]);
-      }
+      setRevision(value => value + 1);
       setLeadModalOpen(false);
     } catch {
       // Leave the form open if the API is unavailable.
@@ -212,8 +297,19 @@ export function LeadsListsView() {
     e.preventDefault();
     const col = newColumnName.trim();
     if (!col) return;
-    if (!customLeadColumns.some((c) => c.toLowerCase() === col.toLowerCase())) {
-      try { const next = [...customLeadColumns, col]; await apiFetch("/leads/columns", {method: "POST", body: JSON.stringify({columns: next})}); setCustomLeadColumns(next); } catch { window.alert("Could not save column"); return; }
+    if (isBuiltInContactColumn(col) || normalizeContactColumns([...customLeadColumns, col]).length === customLeadColumns.length) {
+      setColumnError('This column already exists.');
+      return;
+    }
+    setColumnError('');
+    try {
+      const saved = await apiFetch<string[]>('/leads/columns', {
+        method: 'POST', body: JSON.stringify({ columns: [...customLeadColumns, col] }),
+      });
+      setCustomLeadColumns(saved);
+    } catch {
+      setColumnError('Could not save column.');
+      return;
     }
     setNewColumnName('');
   };
@@ -292,114 +388,41 @@ export function LeadsListsView() {
     }
   };
 
-  const handleCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const handleCsvUpload = async (file?: File) => {
+    setCsvPreview(undefined);
+    setCsvError('');
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const text = String(reader.result ?? '');
-      const lines = text
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      if (lines.length < 2) return;
-      const rawHeaders = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
-      const headers = rawHeaders.map((h) => h.toLowerCase());
-      const emailIdx = headers.findIndex((h) => h.includes('email'));
-      if (emailIdx === -1) return;
-      const fnIdx = headers.findIndex((h) => h.includes('first'));
-      const lnIdx = headers.findIndex((h) => h.includes('last'));
-      const coIdx = headers.findIndex((h) => h.includes('company') || h.includes('business'));
-      const webIdx = headers.findIndex((h) => h.includes('website') || h.includes('domain'));
-      const phoneIdx = headers.findIndex((h) => h.includes('phone'));
-
-      const standardIndices = new Set([emailIdx, fnIdx, lnIdx, coIdx, webIdx, phoneIdx]);
-      const extraCols = rawHeaders
-        .map((name, idx) => ({ name, idx }))
-        .filter((item) => !standardIndices.has(item.idx) && item.name.length > 0);
-
-      if (extraCols.length > 0) {
-        setCustomLeadColumns((prev) => {
-          const next = [...prev];
-          for (const ec of extraCols) {
-            if (!next.some((c) => c.toLowerCase() === ec.name.toLowerCase())) {
-              next.push(ec.name);
-            }
-          }
-          return next;
-        });
-      }
-
-      const imported: LeadRecord[] = [];
-      for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
-        const addr = (cols[emailIdx] ?? '').toLowerCase();
-        if (!addr.includes('@')) continue;
-        const customFields: Record<string, string> = {};
-        for (const ec of extraCols) {
-          if (cols[ec.idx]) customFields[ec.name] = cols[ec.idx];
-        }
-        imported.push({
-          id: `lead-csv-${Date.now()}-${i}`,
-          email: addr,
-          firstName: fnIdx >= 0 ? cols[fnIdx] ?? '' : '',
-          lastName: lnIdx >= 0 ? cols[lnIdx] ?? '' : '',
-          company: coIdx >= 0 ? cols[coIdx] ?? '' : '',
-          website: webIdx >= 0 ? cols[webIdx] ?? '' : '',
-          phone: phoneIdx >= 0 ? cols[phoneIdx] ?? '' : '',
-          status: 'active',
-          lists: listFilter !== 'all' && listFilter !== 'unassigned' ? [listFilter] : [],
-          customFields,
-          createdAt: new Date().toISOString().slice(0, 10),
-        });
-      }
-      if (imported.length > 0) {
-        try {
-          for (const lead of imported) {
-            const saved = await apiFetch<{id: string}>("/leads", {method: "POST", body: JSON.stringify({...lead, listIds: lists.filter(list => lead.lists.includes(list.name)).map(list => list.id)})});
-            setLeads(prev => [{...lead, id: saved.id}, ...prev.filter(item => item.id !== saved.id)]);
-          }
-          await apiFetch('/leads/columns', {method: 'POST', body: JSON.stringify({columns: [...new Set([...customLeadColumns, ...extraCols.map(col => col.name)])]})});
-        } catch { window.alert('Import stopped because a lead could not be saved. Already saved leads remain available.'); }
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
+    setCsvBusy(true);
+    try {
+      if (file.size > 25 * 1024 * 1024) throw new Error('CSV exceeds 25 MiB');
+      const preview = await apiFetch<{ importId: string; checksum: string; total: number; eligible: number; skipped: number }>('/leads/import/csv/upload', {
+        method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: file,
+      });
+      setCsvPreview(preview);
+    } catch (error) {
+      setCsvError(error instanceof Error ? error.message : 'Could not read CSV.');
+    } finally {
+      setCsvBusy(false);
+    }
   };
 
-  const handleExportCsv = () => {
-    const headerRow = [
-      'email',
-      'first_name',
-      'last_name',
-      'company',
-      'website',
-      'status',
-      'lists',
-      ...customLeadColumns,
-    ].join(',');
-    const rows = [
-      headerRow,
-      ...filteredLeads.map((l) =>
-        [
-          l.email,
-          l.firstName,
-          l.lastName,
-          `"${l.company.replace(/"/g, '""')}"`,
-          l.website,
-          l.status,
-          `"${l.lists.length ? l.lists.join('; ') : 'Unassigned / Global'}"`,
-          ...customLeadColumns.map((col) => `"${(l.customFields?.[col] ?? '').replace(/"/g, '""')}"`),
-        ].join(','),
-      ),
-    ];
-    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'mailforge-leads.csv';
-    a.click();
-    URL.revokeObjectURL(url);
+  const confirmCsvImport = async () => {
+    if (!csvPreview) return;
+    setCsvBusy(true);
+    setCsvError('');
+    try {
+      const job = await apiFetch<{ jobId: string }>('/leads/import/csv', {
+        method: 'POST',
+        body: JSON.stringify({ importId: csvPreview.importId, checksum: csvPreview.checksum, listIds: csvList === 'none' ? [] : [csvList] }),
+      });
+      setCsvProgress(0);
+      setCsvResult(undefined);
+      setCsvJob(job.jobId);
+    } catch (error) {
+      setCsvError(error instanceof Error ? error.message : 'Could not start import.');
+    } finally {
+      setCsvBusy(false);
+    }
   };
 
   return (
@@ -407,38 +430,122 @@ export function LeadsListsView() {
       {/* Header */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">Leads &amp; Lists</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">Contacts &amp; Lists</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {leads.length} total leads · {unassignedCount} unassigned (global) · {lists.length} lists ·{' '}
+            {lists.length} lists �{' '}
             {customLeadColumns.length} custom columns
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".csv"
-            className="hidden"
-            onChange={handleCsvUpload}
-          />
           <Button variant="outline" size="sm" onClick={() => setColumnsModalOpen(true)}>
             <Columns3 className="h-4 w-4" /> Custom Columns
           </Button>
-          <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()}>
+          <Button variant="outline" size="sm" onClick={() => setCsvOpen(true)}>
             <Upload className="h-4 w-4" /> Import CSV
           </Button>
-          <Button variant="outline" size="sm" onClick={handleExportCsv}>
-            <Download className="h-4 w-4" /> Export
+          <Button variant="outline" size="sm" asChild>
+            <a href="/api/v1/leads/import/template"><Download className="h-4 w-4" /> CSV template</a>
           </Button>
+          <Button variant="outline" size="sm" onClick={() => setExportOpen(true)}>
+            <Download className="h-4 w-4" /> Export contacts
+          </Button>
+          <Button variant="outline" size="sm" onClick={openOwnership}>Assign owner</Button>
           <Button variant="outline" size="sm" onClick={() => setListModalOpen(true)}>
             <FolderPlus className="h-4 w-4" /> New List
           </Button>
           <Button size="sm" onClick={openAddLead}>
-            <UserPlus className="h-4 w-4" /> Add Lead
+            <UserPlus className="h-4 w-4" /> Add Contact
           </Button>
         </div>
       </div>
+
+      <Dialog open={csvOpen} onOpenChange={setCsvOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Import CSV</DialogTitle>
+            <DialogDescription>Select a CSV file and destination list.</DialogDescription>
+          </DialogHeader>
+          <Input type="file" accept=".csv,text/csv" aria-label="CSV file"
+            disabled={csvBusy || !!csvJob} onChange={event => void handleCsvUpload(event.target.files?.[0])} />
+          <Select value={csvList} onValueChange={setCsvList} disabled={csvBusy || !!csvJob}>
+            <SelectTrigger aria-label="Destination list"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="none">Unassigned</SelectItem>
+              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          {csvError && <p role="alert" className="text-sm text-destructive">{csvError}</p>}
+          {csvPreview && !csvJob && (
+            <p className="text-sm">{csvPreview.eligible} ready for verification � {csvPreview.skipped} skipped in preview. DNS and workspace checks run after confirmation.</p>
+          )}
+          {csvJob && !csvResult && !csvError && <p role="status">Verifying and importing contacts� {csvProgress} rows checked.</p>}
+          {csvResult && <p role="status">{csvResult.imported} imported � {csvResult.skipped} skipped{csvResult.verificationPending ? ` � ${csvResult.verificationPending} could not be verified by DNS` : ''}</p>}
+          <DialogFooter>
+            {csvResult && <Button variant="outline" asChild>
+              <a href={`/api/v1/leads/import/csv/${csvJob}/report`}>Download report</a>
+            </Button>}
+            {csvResult
+              ? <Button onClick={() => window.location.reload()}>Refresh contacts</Button>
+              : <Button disabled={csvBusy || !!csvJob || !csvPreview?.eligible} onClick={() => void confirmCsvImport()}>
+                  Confirm import
+                </Button>}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={exportOpen} onOpenChange={setExportOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Export contacts</DialogTitle>
+            <DialogDescription>Select which leads to include in the CSV.</DialogDescription>
+          </DialogHeader>
+          <Select value={exportList} onValueChange={setExportList}>
+            <SelectTrigger aria-label="Export scope"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Master list · all workspace contacts</SelectItem>
+              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          <DialogFooter>
+            <Button asChild>
+              <a href={'/api/v1' + scopedPath('/leads/export/csv?' + new URLSearchParams({
+                ...(exportList !== 'all' ? {listId: exportList} : {}),
+                ...(ownerFilter !== 'all' ? {ownerId: ownerFilter} : {}),
+              }))}>Download CSV</a>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={ownershipOpen} onOpenChange={setOwnershipOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Assign owner</DialogTitle>
+            <DialogDescription>Assign selected prospects, an entire list, or both.</DialogDescription>
+          </DialogHeader>
+          <Select value={ownershipList} onValueChange={setOwnershipList}>
+            <SelectTrigger aria-label="List to assign"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="none">Selected prospects only</SelectItem>
+              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          <Select value={newOwner} onValueChange={setNewOwner}>
+            <SelectTrigger aria-label="New owner"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="admin-only">Administrator only</SelectItem>
+              {ownershipMembers.filter(member => !member.disabledAt).map(member => (
+                <SelectItem key={member.id} value={member.id}>{member.name} � {member.email}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {ownershipStatus && <p role="status" className="text-sm">{ownershipStatus}</p>}
+          <DialogFooter>
+            <Button onClick={() => void assignOwner()} disabled={ownershipBusy || (!selectedIds.size && ownershipList === 'none')}>Assign</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Filter Toolbar */}
       <Card>
@@ -448,8 +555,9 @@ export function LeadsListsView() {
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}
+                maxLength={200}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search by name, email, company, custom fields, list, or template..."
+                placeholder="Search contacts�"
                 className="pl-9"
               />
             </div>
@@ -461,9 +569,9 @@ export function LeadsListsView() {
                     <SelectValue placeholder="Filter by List" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">All Lists ({leads.length})</SelectItem>
+                    <SelectItem value="all">All Lists</SelectItem>
                     <SelectItem value="unassigned">
-                      Unassigned / Global ({unassignedCount})
+                      Unassigned / Global
                     </SelectItem>
                     {lists.map((lst) => (
                       <SelectItem key={lst.id} value={lst.name}>
@@ -487,6 +595,25 @@ export function LeadsListsView() {
                   </SelectContent>
                 </Select>
               </div>
+
+              {!viewUser && owners.length > 0 && (
+                <div className="w-44">
+                  <Select value={ownerFilter} onValueChange={setOwnerFilter}>
+                    <SelectTrigger>
+                      <SelectValue placeholder="Owner" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Owners</SelectItem>
+                      <SelectItem value="admin">Admin-owned</SelectItem>
+                      {owners.map((owner) => (
+                        <SelectItem key={owner.id} value={owner.id}>
+                          {owner.name} ({owner.role})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
 
               <div className="w-48">
                 <Select value={templateFilter} onValueChange={setTemplateFilter}>
@@ -515,7 +642,7 @@ export function LeadsListsView() {
           {selectedIds.size > 0 && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
               <span className="text-sm font-medium">
-                {selectedIds.size} lead{selectedIds.size > 1 ? 's' : ''} selected
+                {selectedIds.size} contact{selectedIds.size > 1 ? 's' : ''} selected
               </span>
               <div className="flex items-center gap-2">
                 <div className="w-52">
@@ -554,10 +681,11 @@ export function LeadsListsView() {
                       filteredLeads.length > 0 && selectedIds.size === filteredLeads.length
                     }
                     onCheckedChange={(v) => toggleAllVisible(Boolean(v))}
-                    aria-label="Select all visible leads"
+                    aria-label="Select all visible contacts"
                   />
                 </TableHead>
-                <TableHead>Lead</TableHead>
+                <TableHead>Contact</TableHead>
+                <TableHead>Email</TableHead>
                 <TableHead>Company</TableHead>
                 <TableHead>Website</TableHead><TableHead>Phone</TableHead>
                 <TableHead>List Assignment</TableHead>
@@ -573,10 +701,10 @@ export function LeadsListsView() {
               {filteredLeads.length === 0 ? (
                 <TableRow>
                   <TableCell
-                    colSpan={8 + customLeadColumns.length}
+                    colSpan={10 + customLeadColumns.length}
                     className="py-12 text-center text-muted-foreground"
                   >
-                    No leads match your current search and filters.
+                    {loadingContacts ? 'Loading contacts�' : contactsError || 'No contacts match your search and filters.'}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -594,15 +722,15 @@ export function LeadsListsView() {
                     </TableCell>
                     <TableCell>
                       <div className="font-medium text-foreground">
-                        {[lead.firstName, lead.lastName].filter(Boolean).join(' ') || '—'}
+                        {contactName(lead) || '—'}
                       </div>
-                      <div className="text-xs text-muted-foreground">{lead.email}</div>
                     </TableCell>
+                    <TableCell>{lead.email}</TableCell>
                     <TableCell>{lead.company || '—'}</TableCell>
                     <TableCell className="text-xs text-muted-foreground">
                       {lead.website || '—'}
                     </TableCell>
-                    <TableCell>{lead.phone || "�"}</TableCell><TableCell>
+                    <TableCell>{lead.phone || "�"}</TableCell><TableCell>
                       {lead.lists.length === 0 ? (
                         <Badge variant="outline" className="gap-1 text-muted-foreground">
                           <Globe className="h-3 w-3" /> Unassigned (Global)
@@ -653,14 +781,24 @@ export function LeadsListsView() {
               )}
             </TableBody>
           </Table>
+          <div className="flex items-center justify-end gap-3 pt-4">
+            <span role="status" className="text-sm text-muted-foreground">
+              {contactsError || (loadingContacts ? 'Loading contacts�' : `Page ${cursors.length + 1} � ${leads.length} contacts`)}
+            </span>
+            {contactsError && <Button variant="outline" size="sm" onClick={() => setRevision(value => value + 1)}>Retry</Button>}
+            <Button variant="outline" size="sm" disabled={loadingContacts || !cursor}
+              onClick={() => setPagination({ key: filterKey, cursors: cursors.slice(0, -1) })}>Previous</Button>
+            <Button variant="outline" size="sm" disabled={loadingContacts || !!contactsError || !nextCursor}
+              onClick={() => nextCursor && setPagination({ key: filterKey, cursors: [...cursors, nextCursor] })}>Next</Button>
+          </div>
         </CardContent>
       </Card>
 
-      {/* Add / Edit Lead Dialog (including dynamic Custom Fields) */}
+      {/* Add / Edit Contact Dialog (including dynamic Custom Fields) */}
       <Dialog open={leadModalOpen} onOpenChange={setLeadModalOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>{editingLeadId ? 'Edit Lead' : 'Add New Lead'}</DialogTitle>
+            <DialogTitle>{editingLeadId ? 'Edit Contact' : 'Add Contact'}</DialogTitle>
             <DialogDescription>
               Assign to a list or leave unassigned in the global pool. Custom columns appear below automatically.
             </DialogDescription>
@@ -677,25 +815,9 @@ export function LeadsListsView() {
                 placeholder="founder@company.com"
               />
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <Label htmlFor="lead-first">First Name</Label>
-                <Input
-                  id="lead-first"
-                  value={firstName}
-                  onChange={(e) => setFirstName(e.target.value)}
-                  placeholder="Alex"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="lead-last">Last Name</Label>
-                <Input
-                  id="lead-last"
-                  value={lastName}
-                  onChange={(e) => setLastName(e.target.value)}
-                  placeholder="Rivera"
-                />
-              </div>
+            <div className="space-y-2">
+              <Label htmlFor="contact-name">Contact name</Label>
+              <Input id="contact-name" value={name} onChange={event => setName(event.target.value)} placeholder="Alex Rivera" />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
@@ -725,7 +847,7 @@ export function LeadsListsView() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="unassigned">
-                    Unassigned — Keep in Global Leads (no list)
+                    Master list only
                   </SelectItem>
                   {lists.map((lst) => (
                     <SelectItem key={lst.id} value={lst.name}>
@@ -777,7 +899,7 @@ export function LeadsListsView() {
           <DialogHeader>
             <DialogTitle>Manage Custom Columns</DialogTitle>
             <DialogDescription>
-              Add any custom field column to the Leads table (also usable as{' '}
+              Add any custom field column to the Contacts table (also usable as{' '}
               <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">
                 {'{{custom.field}}'}
               </code>{' '}
@@ -785,6 +907,13 @@ export function LeadsListsView() {
             </DialogDescription>
           </DialogHeader>
 
+          <div className="space-y-2">
+            <h3 className="text-sm font-medium">Built-in columns</h3>
+            <div className="flex flex-wrap gap-2">
+              {builtInColumns.map(column => <Badge key={column} variant="outline">{column}</Badge>)}
+            </div>
+          </div>
+          {columnError && <p role="alert" className="text-sm text-destructive">{columnError}</p>}
           <form onSubmit={handleAddColumn} className="flex items-center gap-2">
             <Input
               value={newColumnName}

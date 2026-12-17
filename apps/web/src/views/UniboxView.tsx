@@ -1,3 +1,5 @@
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useNavigate } from 'react-router-dom';
 import React, { useMemo, useState } from 'react';
 import {
   CheckCheck,
@@ -38,9 +40,11 @@ const CATEGORY_LABELS: Record<ReplyThreadRecord['category'], string> = {
 };
 
 export function UniboxView() {
+  const navigate = useNavigate();
   const {
     replies,
     setReplies,
+    saveReplyReadState,
     campaigns,
     templates,
     senders,
@@ -53,6 +57,9 @@ export function UniboxView() {
   const [campaignFilter, setCampaignFilter] = useState<string>('all');
   const [templateFilter, setTemplateFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [qualification, setQualification] = useState<{ id: string; interested: boolean }>();
+  const [qualificationError, setQualificationError] = useState('');
+  const [readError, setReadError] = useState('');
   const [unreadOnly, setUnreadOnly] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string>(replies[0]?.id ?? '');
@@ -117,16 +124,43 @@ export function UniboxView() {
   const handleSelectThread = (thread: ReplyThreadRecord) => {
     setSelectedId(thread.id);
     if (!thread.isRead) {
-      setReplies((prev) => prev.map((r) => (r.id === thread.id ? { ...r, isRead: true } : r)));
+      handleToggleRead(thread.id, true);
     }
   };
 
-  const handleCategoryChange = (id: string, category: ReplyThreadRecord['category']) => {
-    apiFetch(`/unibox/replies/${id}`, {method: "PATCH", body: JSON.stringify({category})}).then(() => setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, category } : r)))).catch(() => window.alert("Could not save category"));
+  const handleCategoryChange = async (id: string, category: ReplyThreadRecord['category']) => {
+    if (category === 'interested') { setQualification({ id, interested: true }); return; }
+    setQualificationError('');
+    try {
+      await apiFetch(`/unibox/replies/${id}`, { method: 'PATCH', body: JSON.stringify({ category }) });
+      setReplies(rows => rows.map(row => row.id === id ? { ...row, category } : row));
+    } catch {
+      setQualificationError('Could not save the reply category.');
+    }
+  };
+
+  const markAsLead = (id: string) => setQualification({ id, interested: false });
+
+  const confirmQualification = async () => {
+    if (!qualification) return;
+    const { id, interested } = qualification;
+    setQualificationError('');
+    try {
+      await apiFetch(interested ? `/unibox/replies/${id}` : `/unibox/replies/${id}/qualify`, interested
+        ? { method: 'PATCH', body: JSON.stringify({ category: 'interested' }) }
+        : { method: 'POST' });
+      if (interested) setReplies(rows => rows.map(row => row.id === id ? { ...row, category: 'interested' } : row));
+      else navigate('/lead');
+    } catch {
+      setQualificationError('Could not qualify this reply. Check that it is linked to a prospect.');
+    } finally {
+      setQualification(undefined);
+    }
   };
 
   const handleToggleRead = (id: string, isRead: boolean) => {
-    apiFetch(`/unibox/replies/${id}`, {method: "PATCH", body: JSON.stringify({isRead})}).then(() => setReplies((prev) => prev.map((r) => (r.id === id ? { ...r, isRead } : r)))).catch(() => window.alert("Could not save read status"));
+    setReadError('');
+    void saveReplyReadState(id, isRead).catch(() => setReadError('Could not save read status.'));
   };
 
   const handleSendReply = async (e: React.FormEvent) => {
@@ -184,6 +218,9 @@ export function UniboxView() {
 
   return (
     <div className="flex h-full w-full min-h-0 flex-col bg-background">
+      <ConfirmDialog open={Boolean(qualification)} title="Qualify prospect?"
+        description="The prospect will appear in Lead, and pending outreach will stop."
+        confirmLabel="Qualify prospect" onCancel={() => setQualification(undefined)} onConfirm={confirmQualification} />
       {/* Top Filter Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-border bg-card px-5 py-3">
         <div className="relative min-w-[220px] flex-1">
@@ -350,6 +387,8 @@ export function UniboxView() {
             </div>
           ) : (
             <>
+              {readError && <p role="alert" className="px-4 pt-2 text-sm text-destructive">{readError}</p>}
+              {qualificationError && <p role="alert" className="px-4 pt-2 text-sm text-destructive">{qualificationError}</p>}
               {/* Thread Header */}
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-6 py-4">
                 <div className="min-w-0">
@@ -390,6 +429,9 @@ export function UniboxView() {
                       </SelectContent>
                     </Select>
                   </div>
+                  <Button variant="outline" size="sm" onClick={() => void markAsLead(activeThread.id)}>
+                    Mark as lead
+                  </Button>
                   <Button
                     variant="outline"
                     size="sm"

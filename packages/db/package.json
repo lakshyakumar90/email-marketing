@@ -7,12 +7,12 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests",
-    "migrate": "psql \"$DATABASE_URL\" -f sql/init.sql",
+    "migrate": "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f sql/init.sql -f sql/002_recipient_step.sql -f sql/003_reply_read_states.sql -f sql/004_mailbox_send_ledger.sql -f sql/005_qualified_leads.sql -f sql/006_csv_imports.sql -f sql/007_qualification_history.sql -f sql/008_csv_import_reports.sql -f sql/009_better_auth.sql -f sql/010_workspace_ownership.sql -f sql/011_grants_and_dispatch.sql -f sql/012_smtp_retry.sql -f sql/013_contact_template_lookup.sql -f sql/014_master_contacts_bulk_sending.sql -f sql/015_due.sql -f sql/016_pacing.sql -f sql/017_custom.sql -f sql/018_sequences.sql -f sql/019_controls.sql",
     "clean": "rm -rf dist"
   },
   "dependencies": {
     "@mailforge/shared": "*",
-    "drizzle-orm": "^0.36.4",
+    "drizzle-orm": "^0.45.4",
     "pg": "^8.13.1"
   },
   "devDependencies": {

@@ -1,3 +1,5 @@
+import {Cleanup} from '../components/Cleanup';
+import { PerformanceReport } from '../components/PerformanceReport';
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
@@ -334,8 +336,10 @@ export function DashboardView() {
       </Card>
 
       {/* Detailed Breakdown Tabs */}
+      <PerformanceReport />
+      <Cleanup />
       <Tabs defaultValue="campaigns" className="space-y-4">
-        <TabsList>
+        <TabsList className="h-auto max-w-full flex-wrap">
           <TabsTrigger value="campaigns">
             <BarChart3 className="h-3.5 w-3.5" /> By Campaign
           </TabsTrigger>

@@ -1,3 +1,4 @@
+import { graphReplies } from '../inbound';
 import type {
   EmailProviderAdapter,
   OutboundEmailMessage,
@@ -9,6 +10,8 @@ export class OutlookGraphAdapter implements EmailProviderAdapter {
   readonly provider = 'outlook' as const;
 
   constructor(private readonly credentials: OutlookGraphCredentials) {}
+
+  fetchRepliesSince(since:Date) { return graphReplies(this.credentials.accessToken,since); }
 
   async verifyConnection(): Promise<{ ok: boolean; error?: string }> {
     try {

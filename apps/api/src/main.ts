@@ -1,10 +1,15 @@
 import 'reflect-metadata';
+import { json } from 'express';
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  app.use('/api/v1/webhooks/ses/sns', json({type:['text/plain','application/json'],limit:'512kb'}));
+  app.use('/api/v1/campaigns', json({ limit: '16mb' }));
+  app.use('/api/v1/leads/import/csv', json({ limit: '32mb' }));
+  app.use(json());
   app.setGlobalPrefix('api/v1');
   app.enableCors({
     origin: process.env.WEB_URL ?? 'http://localhost:5173',

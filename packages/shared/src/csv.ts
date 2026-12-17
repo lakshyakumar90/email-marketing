@@ -84,3 +84,123 @@ export function serializeCsvRecords(
   ];
   return lines.join('\n');
 }
+
+const contactAliases: Record<string, string> = {
+  email: 'email', email_address: 'email', e_mail: 'email', work_email: 'email',
+  name: 'name', full_name: 'name', contact: 'name', contact_name: 'name',
+  first_name: 'first_name', given_name: 'first_name', last_name: 'last_name', surname: 'last_name',
+  company: 'company', company_name: 'company', business: 'company', business_name: 'company', organization: 'company',
+  website: 'website', website_url: 'website', company_website: 'website',
+  phone: 'phone', phone_number: 'phone', mobile: 'phone', mobile_number: 'phone', telephone: 'phone',
+};
+
+function columnKey(value: string) {
+  return value.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+export function isBuiltInContactColumn(value: string) {
+  const key = columnKey(value.replace(/^custom\./i, ''));
+  return Object.hasOwn(contactAliases, key) || ['list', 'lists', 'list_assignment', 'last_template', 'status', 'edit', 'actions'].includes(key);
+}
+
+export function normalizeContactColumns(values: string[]) {
+  const seen = new Set<string>();
+  return values.map(value => value.trim()).filter(value => {
+    const key = columnKey(value);
+    if (!key || seen.has(key) || isBuiltInContactColumn(value)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function normalizeContactHeader(value: string) {
+  const explicit = /^custom\./i.test(value);
+  const key = columnKey(value.replace(/^custom\./i, ''));
+  if (!key || !/^[a-z]/.test(key)) throw new Error('CSV contains an invalid column header');
+  if (!explicit && Object.hasOwn(contactAliases, key)) return contactAliases[key];
+  if (isBuiltInContactColumn(value)) throw new Error(`CSV column "${value}" is managed by MailForge`);
+  return `custom.${key}`;
+}
+
+export function createLeadCsvParser() {
+  const encoder = new TextEncoder();
+  let headers: string[] | undefined;
+  let cells: string[] = [];
+  let field = '';
+  let mode: 'plain' | 'quoted' | 'closed' = 'plain';
+  let skipLf = false;
+  let count = 0;
+
+  function pushField() {
+    if (encoder.encode(field).length > 8192) throw new Error('CSV field exceeds 8 KiB');
+    cells.push(field.trim());
+    if (cells.length > 50) throw new Error('CSV exceeds 50 columns');
+    field = '';
+    mode = 'plain';
+  }
+
+  function pushRow() {
+    pushField();
+    const row = cells;
+    cells = [];
+    if (!headers) {
+      const normalized = row.map(normalizeContactHeader);
+      if (!normalized.includes('email')) throw new Error('CSV requires an email column');
+      if (new Set(normalized).size !== normalized.length) throw new Error('CSV contains duplicate columns');
+      headers = normalized;
+      return;
+    }
+
+    if (row.length !== headers.length) throw new Error(`CSV row ${count + 2} has the wrong number of columns`);
+    if (++count > 50_000) throw new Error('CSV exceeds 50,000 rows');
+    return Object.fromEntries(headers.map((header, index) => [header, row[index]]));
+  }
+
+  return {
+    *write(chunk: string): Generator<Record<string, string>> {
+      for (const char of chunk) {
+        if (char === '\u0000') throw new Error('CSV contains an invalid null character');
+        if (skipLf) {
+          skipLf = false;
+          if (char === '\n') continue;
+        }
+        if (mode === 'quoted') {
+          if (char === '"') mode = 'closed';
+          else field += char;
+        } else if (char === '"' && mode === 'closed') {
+          field += '"';
+          mode = 'quoted';
+        } else if (char === ',') {
+          pushField();
+        } else if (char === '\n' || char === '\r') {
+          skipLf = char === '\r';
+          const row = pushRow();
+          if (row) yield row;
+        } else if (char === '"' && mode === 'plain' && !field) {
+          mode = 'quoted';
+        } else if (char === '"' || mode === 'closed') {
+          throw new Error(`Malformed CSV at row ${count + (headers ? 2 : 1)}`);
+        } else {
+          field += char;
+        }
+        if (field.length > 8192) throw new Error('CSV field exceeds 8 KiB');
+      }
+    },
+    finish() {
+      if (mode === 'quoted') throw new Error('CSV has an unterminated quoted field');
+      const row = field || cells.length || mode === 'closed' ? pushRow() : undefined;
+      if (!headers) throw new Error('CSV requires an email column');
+      return row;
+    },
+  };
+}
+
+export function parseLeadCsv(input: string): Array<Record<string, string>> {
+  if (new TextEncoder().encode(input).length > 25 * 1024 * 1024) throw new Error('CSV exceeds 25 MiB');
+  const parser = createLeadCsvParser();
+  const rows = [...parser.write(input.replace(/^\uFEFF/, ''))];
+  const last = parser.finish();
+  if (last) rows.push(last);
+  return rows;
+}

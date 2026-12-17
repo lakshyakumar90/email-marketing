@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Patch, Post } from '@nestjs/common';
-import { senderAccounts, warmupPlans } from '@mailforge/db';
+import { getMailboxWindow, senderAccounts, warmupPlans } from '@mailforge/db';
 import { checkDomainDeliverabilityDns, createEmailProvider } from '@mailforge/providers';
 import {
   CreateWarmupPlanSchema,
@@ -14,7 +14,8 @@ import {
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { InfraService } from '../common/infra.module';
-import { parseWithZod, WorkspaceId } from '../common/request.utils';
+import { executiveGrant } from '@mailforge/db';
+import { parseWithZod, WorkspaceId, WorkspaceMemberParam, type WorkspaceMember } from '../common/request.utils';
 
 const CreateSenderSchema = z.object({
   provider: ProviderTypeSchema,
@@ -56,7 +57,7 @@ export class SendersWarmupService {
     } catch (error) { console.error('Daily sender verification unavailable'); }
   }
 
-  async listSenders(workspaceId: string) {
+  async listSenders(workspaceId: string, ownerId?: string) {
     const rows = await this.infra.db
       .select({
         id: senderAccounts.id,
@@ -73,17 +74,20 @@ export class SendersWarmupService {
         createdAt: senderAccounts.createdAt,
       })
       .from(senderAccounts)
-      .where(eq(senderAccounts.workspaceId, workspaceId));
+      .where(and(eq(senderAccounts.workspaceId, workspaceId), ownerId ? executiveGrant(workspaceId, ownerId, 'sender', senderAccounts.id) : undefined));
 
-    const today = new Date().toISOString().slice(0, 10);
     const enriched = await Promise.all(
       rows.map(async (sender) => {
-        const sentToday = Number(
-          (await this.infra.redis.get(`sender:${sender.id}:sent:${today}`)) ?? 0,
-        );
+        let effectiveCap = sender.dailyLimit;
+        if (sender.warmupEnabled && sender.warmupPlanId) {
+          const [plan] = await this.infra.db.select().from(warmupPlans)
+            .where(eq(warmupPlans.id, sender.warmupPlanId));
+          if (plan) effectiveCap = Math.min(effectiveCap, resolveWarmupDailyCap(plan, sender.warmupDay));
+        }
+        const quota = await getMailboxWindow(this.infra.db, sender.id, effectiveCap);
         const cached = await this.infra.redis.get(`sender-verification:${sender.id}`);
         const verification = cached ? JSON.parse(cached) : null;
-        return { ...sender, sentToday, verification, spfOk: verification?.dns?.hasSpf ?? false, dmarcOk: verification?.dns?.hasDmarc ?? false };
+        return { ...sender, sentToday: quota.used, quota, verification, spfOk: verification?.dns?.hasSpf ?? false, dmarcOk: verification?.dns?.hasDmarc ?? false };
       }),
     );
     return enriched;
@@ -200,8 +204,8 @@ export class SendersController {
   constructor(private readonly service: SendersWarmupService) {}
 
   @Get()
-  list(@WorkspaceId() wsId: string) {
-    return this.service.listSenders(wsId);
+  list(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return this.service.listSenders(member.workspaceId, member.selectedExecutiveId);
   }
 
   @Post()

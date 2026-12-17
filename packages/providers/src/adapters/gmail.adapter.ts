@@ -1,3 +1,4 @@
+import { gmailReplies } from '../inbound';
 import type {
   EmailProviderAdapter,
   GmailOAuthCredentials,
@@ -26,6 +27,8 @@ export class GmailApiAdapter implements EmailProviderAdapter {
   readonly provider = 'gmail' as const;
 
   constructor(private readonly credentials: GmailOAuthCredentials) {}
+
+  fetchRepliesSince(since:Date) { return gmailReplies(this.credentials.accessToken,since); }
 
   async verifyConnection(): Promise<{ ok: boolean; error?: string }> {
     try {

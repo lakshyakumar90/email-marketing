@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { decryptSecret, encryptSecret, hashIpAddress } from './crypto';
-import { parseCsvRecords, serializeCsvRecords } from './csv';
+import { normalizeContactColumns, parseCsvRecords, parseLeadCsv, serializeCsvRecords } from './csv';
 import { generateWarmupPreview, resolveWarmupDailyCap } from './warmup';
 
 describe('@mailforge/shared crypto', () => {
@@ -31,6 +31,16 @@ describe('@mailforge/shared crypto', () => {
 });
 
 describe('@mailforge/shared RFC-4180 CSV parser', () => {
+  it('maps scraper headings and reserves fixed contact columns', () => {
+    const [row] = parseLeadCsv('Email Address,firstName,lastName,Business Name,Mobile Number,Job Title\na@example.test,Ada,Lovelace,Example,123,Engineer');
+    expect(row).toEqual({
+      email: 'a@example.test', first_name: 'Ada', last_name: 'Lovelace',
+      company: 'Example', phone: '123', 'custom.job_title': 'Engineer',
+    });
+    expect(() => parseLeadCsv('Email,Work Email\na@example.test,a@example.test')).toThrow(/duplicate columns/);
+    expect(normalizeContactColumns(['Contact', 'Email Address', 'Last Template', 'Job title', 'job_title'])).toEqual(['Job title']);
+  });
+
   it('handles quoted commas, escaped quotes, and custom fields', () => {
     const csv =
       'Email,First Name,Company,Website\n"alex@acme.io","Alex","Acme, Inc. ""Labs""","https://acme.io"\n"priya@seo.co","Priya","RankBoost, LLC","https://seo.co"';

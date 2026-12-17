@@ -1,3 +1,4 @@
+import { parseCsvRecords } from '../../../../packages/shared/src/csv';
 import React, { useState } from 'react';
 import {
   CheckCircle2,
@@ -42,6 +43,7 @@ import {
 import { apiFetch, type SenderVerification } from '../lib/api';
 import {
   getSenderEffectiveCap,
+  mapWarmupPlan,
   useWorkspace,
   type SenderRecord,
   type WarmupPlanRecord,
@@ -71,7 +73,13 @@ export function SendersWarmupView() {
   const [replyToEmail, setReplyToEmail] = useState('');
   const [dailyLimit, setDailyLimit] = useState('50');
   const [warmupPlanId, setWarmupPlanId] = useState<string>(warmupPlans[0]?.id ?? 'none');
-  const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpUser, setSmtpUser] = useState('');
+  const [imapHost, setImapHost] = useState('');
+  const [imapPort, setImapPort] = useState('993');
+  const [region, setRegion] = useState('ap-southeast-2');
+  const [accessKeyId, setAccessKeyId] = useState('');
+  const [saveError, setSaveError] = useState('');
   const [smtpPort, setSmtpPort] = useState('587');
   const [credentialSecret, setCredentialSecret] = useState('');
   const [savingSender, setSavingSender] = useState(false);
@@ -88,11 +96,11 @@ export function SendersWarmupView() {
   const [activePlanId, setActivePlanId] = useState<string>(warmupPlans[0]?.id ?? '');
   const activePlan = warmupPlans.find((p) => p.id === activePlanId) ?? warmupPlans[0];
 
+  const [senderFile, setSenderFile] = useState<File | null>(null);
+  const importing = connectionMode === 'smtp' && !!senderFile;
+
   const handleAddSender = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedEmail = fromEmail.trim().toLowerCase();
-    if (!cleanedEmail.includes('@')) return;
-
     const provider: SenderRecord['provider'] =
       connectionMode === 'gmail_app_password'
         ? 'smtp'
@@ -102,110 +110,144 @@ export function SendersWarmupView() {
 
     setSavingSender(true);
 
-    let createdId = `snd-${Date.now()}`;
-    if (apiConnected) {
-      try {
-        const credentials =
-          connectionMode === 'gmail_app_password'
-            ? {
-                host: 'smtp.gmail.com',
-                port: 587,
-                secure: false,
-                user: cleanedEmail,
-                pass: credentialSecret.replace(/\s+/g, ''),
-              }
-            : connectionMode === 'smtp'
-              ? {
-                  host: smtpHost.trim() || 'smtp.gmail.com',
-                  port: Number(smtpPort) || 587,
-                  secure: Number(smtpPort) === 465,
-                  user: cleanedEmail,
-                  pass: credentialSecret,
-                }
-              : { token: credentialSecret };
-
-        const res = await apiFetch<{ id: string }>('/senders', {
-          method: 'POST',
-          body: JSON.stringify({
-            provider,
-            fromName: fromName.trim() || cleanedEmail.split('@')[0],
-            fromEmail: cleanedEmail,
-            replyToEmail: (replyToEmail.trim() || cleanedEmail).toLowerCase(),
-            dailyLimit: Math.max(1, Number(dailyLimit) || 50),
-            warmupEnabled: warmupPlanId !== 'none',
-            warmupPlanId: warmupPlanId === 'none' ? undefined : warmupPlanId,
-            credentials,
-          }),
-        });
-        if (res?.id) createdId = res.id;
-      } catch {
-        // Fallback to local state
+    setSaveError('');
+    let saved = 0;
+    try {
+      const rows: Array<Record<string,string>> = importing && senderFile
+        ? parseCsvRecords(await senderFile.text()).rows
+        : [{ email: fromEmail, name: fromName, password: credentialSecret }];
+      if (!rows.length || rows.length > 500 || rows.some(row =>
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.email?.trim()) || !row.password)) {
+        setSaveError('Enter a valid email and password for each account. Use 1 to 500 rows per CSV.');
+        return;
       }
+      const existing = new Set(senders.map(sender => sender.fromEmail.toLowerCase()));
+      for (const row of rows) {
+        const cleanedEmail = row.email.trim().toLowerCase();
+        if (importing && existing.has(cleanedEmail)) continue;
+
+            const credentials =
+              connectionMode === 'gmail_app_password'
+                ? {
+                    host: 'smtp.gmail.com',
+                    port: 587,
+                    secure: false,
+                    user: cleanedEmail,
+                    pass: credentialSecret.replace(/\s+/g, ''),
+                  }
+                : connectionMode === 'smtp'
+                  ? {
+                      host: smtpHost.trim().toLowerCase(),
+                      port: Number(smtpPort) || 587,
+                      secure: Number(smtpPort) === 465,
+                      user: (importing ? row.username?.trim() : smtpUser.trim()) || cleanedEmail,
+                      pass: row.password,
+                      imapHost: imapHost.trim() || undefined,
+                      imapPort: Number(imapPort) || 993,
+                    }
+                  : connectionMode === 'ses'
+                    ? { region: region.trim(), accessKeyId: accessKeyId.trim(), secretAccessKey: credentialSecret }
+                    : { accessToken: credentialSecret };
+
+            const res = await apiFetch<{ id: string }>('/senders', {
+              method: 'POST',
+              body: JSON.stringify({
+                provider,
+                fromName: row.name?.trim() || cleanedEmail.split('@')[0],
+                fromEmail: cleanedEmail,
+                replyToEmail: ((importing ? '' : replyToEmail.trim()) || cleanedEmail).toLowerCase(),
+                dailyLimit: Math.max(1, Number(dailyLimit) || 50),
+                warmupEnabled: warmupPlanId !== 'none',
+                warmupPlanId: warmupPlanId === 'none' ? undefined : warmupPlanId,
+                credentials,
+              }),
+            });
+            if (!res?.id) throw new Error();
+        const created: SenderRecord = {
+          id: res.id,
+          provider,
+          fromName: row.name?.trim() || cleanedEmail.split('@')[0],
+          fromEmail: cleanedEmail,
+          replyToEmail: ((importing ? '' : replyToEmail.trim()) || cleanedEmail).toLowerCase(),
+          dailyLimit: Math.max(1, Number(dailyLimit) || 50),
+          sentToday: 0,
+          warmupEnabled: warmupPlanId !== 'none',
+          warmupDay: 1,
+          warmupPlanId: warmupPlanId === 'none' ? null : warmupPlanId,
+          spfOk: false,
+          dmarcOk: false,
+          isActive: true,
+        };
+
+        setSenders((prev) => [created, ...prev]);
+        existing.add(cleanedEmail);
+        saved++;
+      }
+      if (!saved) {
+        setSaveError('All addresses in this file are already connected.');
+        return;
+      }
+    } catch {
+      setSaveError(`Saved ${saved} accounts. Check the remaining addresses and API connection, then retry.`);
+      return;
+    } finally {
+      setSavingSender(false);
     }
-
-    const created: SenderRecord = {
-      id: createdId,
-      provider,
-      fromName: fromName.trim() || cleanedEmail.split('@')[0],
-      fromEmail: cleanedEmail,
-      replyToEmail: (replyToEmail.trim() || cleanedEmail).toLowerCase(),
-      dailyLimit: Math.max(1, Number(dailyLimit) || 50),
-      sentToday: 0,
-      warmupEnabled: warmupPlanId !== 'none',
-      warmupDay: 1,
-      warmupPlanId: warmupPlanId === 'none' ? null : warmupPlanId,
-      spfOk: true,
-      dmarcOk: true,
-      isActive: true,
-    };
-
-    setSenders((prev) => [created, ...prev]);
+    setSenderFile(null);
     setFromName('');
     setFromEmail('');
     setReplyToEmail('');
-    setCredentialSecret('');
+    setCredentialSecret(''); setSmtpUser(''); setImapHost(''); setSmtpHost(''); setAccessKeyId('');
     setSavingSender(false);
     setSenderModalOpen(false);
   };
 
-  const handleVerifySender = async (sender: SenderRecord) => {
-    setVerifyingId(sender.id);
-    if (apiConnected) {
-      try {
-        const res = await apiFetch<SenderVerification>(`/senders/${sender.id}/verify`, {
-          method: 'POST',
-        });
-        setSenders((prev) =>
-          prev.map((s) =>
-            s.id === sender.id
-              ? { ...s, spfOk: res.dns.hasSpf, dmarcOk: res.dns.hasDmarc }
-              : s,
-          ),
-        );
-        setVerifyMessage((prev) => ({
-          ...prev,
-          [sender.id]: res.connection.ok
-            ? 'SMTP/Provider connection & DNS verified'
-            : `Connection error: ${res.connection.error ?? 'Check credentials'}`,
-        }));
-        setVerifyingId(null);
-        return;
-      } catch {
-        // Fallback
-      }
-    }
-    setTimeout(() => {
-      setVerifyMessage((prev) => ({
-        ...prev,
-        [sender.id]: 'Verification failed. Please retry; no verification result was saved.',
-      }));
-      setVerifyingId(null);
-    }, 350);
-  };
+  const [batch, setBatch] = useState('');
+  const [summary, setSummary] = useState('');
+  const busy = !!batch || !!verifyingId;
 
-  const handleToggleSender = (id: string, isActive: boolean) => {
-    setSenders((prev) => prev.map((s) => (s.id === id ? { ...s, isActive } : s)));
-  };
+  async function handleVerifySender(sender: SenderRecord) {
+    setVerifyingId(sender.id);
+    try {
+      const result = await apiFetch<SenderVerification>(`/senders/${sender.id}/verify`, {method:'POST'});
+      const {hasSpf,hasDmarc} = result.dns;
+      setSenders(prev => prev.map(s => s.id === sender.id ? {...s,spfOk:hasSpf,dmarcOk:hasDmarc} : s));
+      const label = result.connection.ok
+        ? 'Connected · SPF ' + (hasSpf ? 'found' : 'missing') + ' · DMARC ' + (hasDmarc ? 'found' : 'missing')
+        : 'Connection failed. Check the provider settings.';
+      setVerifyMessage(prev => ({...prev,[sender.id]:label}));
+      return result.connection.ok;
+    } catch {
+      setVerifyMessage(prev => ({...prev,[sender.id]:'Verification failed. Retry this account.'}));
+      return false;
+    } finally { setVerifyingId(null); }
+  }
+
+  async function handleToggleSender(id:string, isActive:boolean) {
+    try {
+      await apiFetch('/senders/'+id,{method:'PATCH',body:JSON.stringify({isActive})});
+      setSenders(prev => prev.map(s => s.id === id ? {...s,isActive} : s));
+      setVerifyMessage(prev => ({...prev,[id]:isActive ? 'Enabled' : 'Paused'}));
+      return true;
+    } catch {
+      setVerifyMessage(prev => ({...prev,[id]:'Could not save the change. Retry this account.'}));
+      return false;
+    }
+  }
+
+  async function runBatch(enable:boolean) {
+    const targets = senders.filter(s => !enable || !s.isActive);
+    if (enable && !window.confirm('Enable '+targets.length+' paused senders? Running campaigns and inbox sync can start using them. Warmup settings and daily limits stay unchanged.')) return;
+    setSummary('');
+    let passed = 0;
+    try {
+      for (const [i,sender] of targets.entries()) {
+        setBatch((enable ? 'Enabling ' : 'Verifying ')+(i+1)+' of '+targets.length);
+        if (await (enable ? handleToggleSender(sender.id,true) : handleVerifySender(sender))) passed++;
+      }
+      setSummary(passed+' of '+targets.length+(enable ? ' enabled' : ' connected')+(passed<targets.length ? ' · Review failed accounts below.' : '.'));
+    } finally { setBatch(''); }
+  }
 
   const handleDeleteSender = async (id: string) => {
     if (!window.confirm('Remove this sending account? This cannot be undone.')) return;
@@ -258,15 +300,11 @@ export function SendersWarmupView() {
           })),
         }),
       });
-      const created: WarmupPlanRecord = {
-        id: apiPlan.id,
-        name: apiPlan.name,
-        description: planDesc.trim() || `Starts at ${start}/day, +${inc}/day up to ${max}/day.`,
-        startDailyLimit: apiPlan.startDailyCap,
-        dailyIncrement: apiPlan.dailyIncrement,
-        maxDailyLimit: apiPlan.maxDailyCap,
+      const created: WarmupPlanRecord = mapWarmupPlan({
+        ...apiPlan,
+        description: planDesc.trim() || undefined,
         daySchedule,
-      };
+      });
       setWarmupPlans((prev) => [...prev, created]);
       setActivePlanId(created.id);
       setPlanName('');
@@ -326,7 +364,14 @@ export function SendersWarmupView() {
 
         {/* Sending Accounts Tab */}
         <TabsContent value="accounts" className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3">
+            <div className="mr-auto text-sm"><strong>{senders.filter(s=>s.isActive).length} enabled</strong> · {senders.filter(s=>!s.isActive).length} paused
+              <p role="status" className="text-xs text-muted-foreground">{batch || summary || 'Verification checks connections without sending email.'}</p>
+            </div>
+            <Button variant="outline" disabled={busy || !senders.length || !apiConnected} onClick={()=>void runBatch(false)}>Verify all</Button>
+            <Button disabled={busy || !senders.some(s=>!s.isActive) || !apiConnected} onClick={()=>void runBatch(true)}>Enable all</Button>
+          </div>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             {senders.map((sender) => {
               const plan = warmupPlans.find((p) => p.id === sender.warmupPlanId);
               const effectiveCap = getSenderEffectiveCap(sender, warmupPlans);
@@ -336,7 +381,7 @@ export function SendersWarmupView() {
               return (
                 <Card key={sender.id}>
                   <CardHeader className="pb-3">
-                    <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <CardTitle className="truncate">{sender.fromName}</CardTitle>
@@ -354,7 +399,7 @@ export function SendersWarmupView() {
                           variant="outline"
                           size="sm"
                           className="h-7 px-2 text-xs"
-                          disabled={verifyingId === sender.id}
+                          disabled={busy}
                           onClick={() => handleVerifySender(sender)}
                         >
                           <RefreshCw
@@ -364,7 +409,8 @@ export function SendersWarmupView() {
                         </Button>
                         <Switch
                           checked={sender.isActive}
-                          onCheckedChange={(v) => handleToggleSender(sender.id, v)}
+                          disabled={busy}
+                          onCheckedChange={async v => {setBatch('Saving sender…'); try {await handleToggleSender(sender.id,v);} finally {setBatch('');}}}
                           aria-label={`Toggle ${sender.fromEmail}`}
                         />
                         <Button
@@ -407,16 +453,19 @@ export function SendersWarmupView() {
                       </div>
                       <div className="text-muted-foreground">
                         <Button variant="outline" size="sm" onClick={async () => {
-                          const value = window.prompt('Daily sending limit', String(sender.dailyLimit));
+                          const value = window.prompt('Rolling 24-hour sending limit', String(sender.dailyLimit));
                           if (value === null) return;
                           const limit = Number(value);
                           if (!Number.isInteger(limit) || limit < 1 || limit > 100000) { window.alert('Enter a whole number from 1 to 100000'); return; }
                           try { await apiFetch(`/senders/${sender.id}`, {method: 'PATCH', body: JSON.stringify({dailyLimit: limit})}); setSenders(prev => prev.map(s => s.id === sender.id ? {...s, dailyLimit: limit} : s)); }
                           catch { window.alert('Could not save sending limit'); }
                         }}>Edit daily limit</Button>
+                        {sender.quota?.nextSendAt && (
+                          <p>Next slot {new Date(sender.quota.nextSendAt).toLocaleString()}</p>
+                        )}
                         {sender.warmupEnabled && plan
                           ? `Warmup Day ${sender.warmupDay} · ${plan.name}`
-                          : `Fixed cap (${sender.dailyLimit}/day)`}
+                          : `Fixed cap (${sender.dailyLimit} per 24 hours)`}
                       </div>
                     </div>
                   </CardContent>
@@ -587,8 +636,8 @@ export function SendersWarmupView() {
       </Tabs>
 
       {/* Connect Sender Account Dialog */}
-      <Dialog open={senderModalOpen} onOpenChange={setSenderModalOpen}>
-        <DialogContent className="max-w-xl">
+      <Dialog open={senderModalOpen} onOpenChange={open => { if (!savingSender) { setSenderModalOpen(open); setSenderFile(null); setCredentialSecret(''); setSaveError(''); } }}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto max-w-xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Server className="h-4 w-4" /> Connect Sending Account
@@ -603,7 +652,7 @@ export function SendersWarmupView() {
               <Label>Provider / Connection Method</Label>
               <Select
                 value={connectionMode}
-                onValueChange={(v) => setConnectionMode(v as ConnectionMode)}
+                onValueChange={(v) => {setSenderFile(null); setConnectionMode(v as ConnectionMode); setCredentialSecret('');}}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -632,7 +681,7 @@ export function SendersWarmupView() {
               <div className="space-y-2">
                 <Label htmlFor="snd-name">From Name *</Label>
                 <Input
-                  id="snd-name"
+                  id="snd-name" disabled={importing}
                   required
                   value={fromName}
                   onChange={(e) => setFromName(e.target.value)}
@@ -642,7 +691,7 @@ export function SendersWarmupView() {
               <div className="space-y-2">
                 <Label htmlFor="snd-email">From Email *</Label>
                 <Input
-                  id="snd-email"
+                  id="snd-email" disabled={importing}
                   type="email"
                   required
                   value={fromEmail}
@@ -656,7 +705,7 @@ export function SendersWarmupView() {
               <div className="space-y-2">
                 <Label htmlFor="snd-reply">Reply-To Email</Label>
                 <Input
-                  id="snd-reply"
+                  id="snd-reply" disabled={importing}
                   type="email"
                   value={replyToEmail}
                   onChange={(e) => setReplyToEmail(e.target.value)}
@@ -664,7 +713,7 @@ export function SendersWarmupView() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="snd-cap">Max Daily Limit</Label>
+                <Label htmlFor="snd-cap">Rolling 24-hour limit</Label>
                 <Input
                   id="snd-cap"
                   type="text"
@@ -672,15 +721,40 @@ export function SendersWarmupView() {
                   value={dailyLimit}
                   onChange={(e) => setDailyLimit(sanitizeDigits(e.target.value))}
                 />
+                <div className="flex gap-2">
+                  {[5, 10, 15].map(limit => (
+                    <Button key={limit} type="button" size="sm"
+                      variant={dailyLimit === String(limit) ? 'default' : 'outline'}
+                      onClick={() => setDailyLimit(String(limit))}>{limit}</Button>
+                  ))}
+                </div>
               </div>
             </div>
 
+            {connectionMode === 'smtp' && (
+              <div className="space-y-1">
+                <Label htmlFor="sender-csv">Optional mailbox CSV</Label>
+                <Input id="sender-csv" type="file" accept=".csv" onChange={e=>setSenderFile(e.target.files?.[0] ?? null)} />
+                <p className="text-xs text-muted-foreground">Columns: email,password,username,name. Only email and password are required. Use one trusted provider per file. All rows share the server settings and per-account limit below. Existing addresses are skipped. Protect the file and delete it after import.</p>
+              </div>
+            )}
+            {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
+            {connectionMode === 'ses' && <div className="grid gap-3 sm:grid-cols-2">
+              <label className="text-sm">AWS region<Input required value={region} onChange={e=>setRegion(e.target.value)} /></label>
+              <label className="text-sm">Access key ID<Input required value={accessKeyId} onChange={e=>setAccessKeyId(e.target.value)} /></label>
+            </div>}
+            {connectionMode === 'smtp' && <div className="grid gap-3 sm:grid-cols-3">
+              <label className="text-sm sm:col-span-3">SMTP username<Input disabled={importing} value={smtpUser} placeholder="Defaults to From Email" onChange={e=>setSmtpUser(e.target.value)} /></label>
+              <label className="text-sm sm:col-span-2">IMAP host for replies<Input value={imapHost} placeholder="imap.example.com" onChange={e=>setImapHost(e.target.value)} /></label>
+              <label className="text-sm">IMAP TLS port<Input type="number" min={1} max={65535} required={!!imapHost} value={imapPort} onChange={e=>setImapPort(e.target.value)} /></label>
+              <p className="text-xs text-muted-foreground sm:col-span-3">IMAP uses the SMTP login. Leave the host blank for send-only relays. Gmail uses imap.gmail.com automatically.</p>
+            </div>}
             {connectionMode === 'smtp' && (
               <div className="grid grid-cols-3 gap-3 rounded-lg border border-border bg-muted/40 p-3">
                 <div className="col-span-2 space-y-1.5">
                   <Label htmlFor="smtp-host">SMTP Host</Label>
                   <Input
-                    id="smtp-host"
+                    id="smtp-host" required pattern="[^\s]+"
                     value={smtpHost}
                     onChange={(e) => setSmtpHost(e.target.value)}
                     placeholder="smtp.postmarkapp.com"
@@ -689,7 +763,7 @@ export function SendersWarmupView() {
                 <div className="space-y-1.5">
                   <Label htmlFor="smtp-port">Port</Label>
                   <Input
-                    id="smtp-port"
+                    id="smtp-port" required pattern="[0-9]{1,5}"
                     type="text"
                     inputMode="numeric"
                     value={smtpPort}
@@ -708,10 +782,10 @@ export function SendersWarmupView() {
                     ? 'SMTP Password'
                     : connectionMode === 'ses'
                       ? 'AWS Secret Access Key'
-                      : 'OAuth Refresh Token'}
+                      : 'OAuth access token (expires)'}
               </Label>
               <Input
-                id="snd-secret"
+                id="snd-secret" disabled={importing} required
                 type="password"
                 value={credentialSecret}
                 onChange={(e) => setCredentialSecret(e.target.value)}
@@ -741,7 +815,7 @@ export function SendersWarmupView() {
                 Cancel
               </Button>
               <Button type="submit" disabled={savingSender}>
-                {savingSender ? 'Connecting...' : 'Save & Connect Account'}
+                {savingSender ? 'Connecting...' : importing ? 'Import SMTP accounts' : 'Save & Connect Account'}
               </Button>
             </DialogFooter>
           </form>

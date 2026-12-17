@@ -1,58 +1,78 @@
-import { Body, Controller, Delete, Get, Injectable, Module, Param, Post } from '@nestjs/common';
-import { listLeads, lists } from '@mailforge/db';
+import { Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Post } from '@nestjs/common';
+import { contactEnrollmentEvents, leads, listLeads, lists } from '@mailforge/db';
 import { CreateListSchema, type CreateListDto } from '@mailforge/shared';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, ne, sql } from 'drizzle-orm';
 import { InfraService } from '../common/infra.module';
-import { parseWithZod, WorkspaceId } from '../common/request.utils';
+import { parseWithZod, WorkspaceId, WorkspaceMemberParam, type WorkspaceMember } from '../common/request.utils';
 
 @Injectable()
 export class ListsService {
   constructor(private readonly infra: InfraService) {}
 
-  async findAll(workspaceId: string) {
+  async findAll(workspaceId: string, ownerId?: string) {
     return this.infra.db
       .select({
         id: lists.id,
         name: lists.name,
         description: lists.description,
         createdAt: lists.createdAt,
-        leadCount: sql<number>`count(${listLeads.leadId})::int`,
+        leadCount: sql<number>`count(${leads.id})::int`,
       })
       .from(lists)
       .leftJoin(listLeads, eq(lists.id, listLeads.listId))
-      .where(eq(lists.workspaceId, workspaceId))
+      .leftJoin(leads, and(eq(leads.id, listLeads.leadId), eq(leads.workspaceId, workspaceId),
+        ownerId ? and(eq(leads.ownerId, ownerId), ne(leads.status, 'qualified')) : undefined))
+      .where(and(eq(lists.workspaceId, workspaceId), ownerId ? eq(lists.ownerId, ownerId) : undefined))
       .groupBy(lists.id);
   }
 
-  async create(workspaceId: string, dto: CreateListDto) {
+  async create(workspaceId: string, dto: CreateListDto, ownerId?: string) {
     const [created] = await this.infra.db
       .insert(lists)
-      .values({ workspaceId, name: dto.name, description: dto.description ?? null })
+      .values({ workspaceId, ownerId, name: dto.name, description: dto.description ?? null })
       .returning();
     return created;
   }
 
-  async addLeads(listId: string, leadIds: string[]) {
-    if (!leadIds.length) return { added: 0 };
-    await this.infra.db
-      .insert(listLeads)
-      .values(leadIds.map((leadId) => ({ listId, leadId })))
-      .onConflictDoNothing();
-    return { added: leadIds.length };
+  async updateMembership(workspaceId: string, listId: string, leadIds: string[], add: boolean, ownerId?: string) {
+    const ids = [...new Set(leadIds)];
+    if (!ids.length) return 0;
+    return this.infra.db.transaction(async tx => {
+      const [list] = await tx.select({ id: lists.id, ownerId: lists.ownerId }).from(lists)
+        .where(and(eq(lists.workspaceId, workspaceId), eq(lists.id, listId), ownerId ? eq(lists.ownerId, ownerId) : undefined)).for('key share');
+      if (!list) throw new NotFoundException('List not found');
+
+      const eligible = await tx.select({ id: leads.id }).from(leads)
+        .where(and(
+          eq(leads.workspaceId, workspaceId),
+          inArray(leads.id, ids),
+          ownerId ? and(eq(leads.ownerId, ownerId), ne(leads.status, 'qualified')) : undefined,
+        )).for('key share');
+      if (eligible.length !== ids.length) throw new NotFoundException('Lead not found');
+
+      if (add) {
+        const inserted = await tx.insert(listLeads).values(ids.map(leadId => ({ listId, leadId })))
+          .onConflictDoNothing().returning({ id: listLeads.leadId });
+        if (inserted.length) {
+          await tx.insert(contactEnrollmentEvents).values(inserted.map(({ id }) => ({
+            workspaceId, leadId: id, ownerId: list.ownerId, eventType: 'upsert',
+          })));
+        }
+        return inserted.length;
+      }
+      const deleted = await tx.delete(listLeads)
+        .where(and(eq(listLeads.listId, listId), inArray(listLeads.leadId, ids)))
+        .returning({ id: listLeads.leadId });
+      return deleted.length;
+    });
   }
 
-  async removeLeads(listId: string, leadIds: string[]) {
-    if (!leadIds.length) return { removed: 0 };
-    await this.infra.db
-      .delete(listLeads)
-      .where(and(eq(listLeads.listId, listId), inArray(listLeads.leadId, leadIds)));
-    return { removed: leadIds.length };
-  }
-
-  async remove(workspaceId: string, id: string) {
-    await this.infra.db
+  async remove(workspaceId: string, id: string, ownerId?: string) {
+    const deleted = await this.infra.db
       .delete(lists)
-      .where(and(eq(lists.workspaceId, workspaceId), eq(lists.id, id)));
+      .where(and(eq(lists.workspaceId, workspaceId), eq(lists.id, id), ownerId ? eq(lists.ownerId, ownerId) : undefined))
+      .returning({ id: lists.id });
+    if (!deleted.length) throw new NotFoundException('List not found');
     return { ok: true };
   }
 }
@@ -62,28 +82,28 @@ export class ListsController {
   constructor(private readonly service: ListsService) {}
 
   @Get()
-  findAll(@WorkspaceId() wsId: string) {
-    return this.service.findAll(wsId);
+  findAll(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return this.service.findAll(member.workspaceId, member.role === 'executive' ? member.id : member.selectedExecutiveId);
   }
 
   @Post()
-  create(@WorkspaceId() wsId: string, @Body() body: unknown) {
-    return this.service.create(wsId, parseWithZod(CreateListSchema, body));
+  create(@WorkspaceMemberParam() member: WorkspaceMember, @Body() body: unknown) {
+    return this.service.create(member.workspaceId, parseWithZod(CreateListSchema, body), member.role === 'executive' ? member.id : member.selectedExecutiveId);
   }
 
   @Post(':id/leads')
-  addLeads(@Param('id') id: string, @Body() body: { leadIds: string[] }) {
-    return this.service.addLeads(id, body.leadIds ?? []);
+  async addLeads(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string, @Body() body: { leadIds: string[] }) {
+    return { added: await this.service.updateMembership(member.workspaceId, id, body.leadIds ?? [], true, member.role === 'executive' ? member.id : member.selectedExecutiveId) };
   }
 
   @Delete(':id/leads')
-  removeLeads(@Param('id') id: string, @Body() body: { leadIds: string[] }) {
-    return this.service.removeLeads(id, body.leadIds ?? []);
+  async removeLeads(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string, @Body() body: { leadIds: string[] }) {
+    return { removed: await this.service.updateMembership(member.workspaceId, id, body.leadIds ?? [], false, member.role === 'executive' ? member.id : member.selectedExecutiveId) };
   }
 
   @Delete(':id')
-  remove(@WorkspaceId() wsId: string, @Param('id') id: string) {
-    return this.service.remove(wsId, id);
+  remove(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string) {
+    return this.service.remove(member.workspaceId, id, member.role === 'executive' ? member.id : member.selectedExecutiveId);
   }
 }
 

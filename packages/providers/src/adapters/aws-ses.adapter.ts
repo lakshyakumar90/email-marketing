@@ -47,7 +47,7 @@ export class AwsSesAdapter implements EmailProviderAdapter {
             ...(message.text ? { Text: { Data: message.text, Charset: 'UTF-8' } } : {}),
           },
           Headers: [
-            { Name: 'Message-ID', Value: message.messageIdHeader },
+            { Name: 'X-MailForge-Message-ID', Value: message.messageIdHeader },
             ...Object.entries(message.headers ?? {}).map(([Name, Value]) => ({ Name, Value })),
           ],
         },
