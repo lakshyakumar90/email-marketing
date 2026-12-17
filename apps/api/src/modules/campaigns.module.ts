@@ -1,3 +1,4 @@
+import { Resolver } from 'node:dns/promises';
 import { Query } from "@nestjs/common";
 import {
   BadRequestException,
@@ -22,6 +23,15 @@ import { parseWithZod, WorkspaceMemberParam, type WorkspaceMember } from '../com
 @Injectable()
 export class CampaignsService {
   constructor(private readonly infra: InfraService) {}
+
+  private async activeSenders(campaign:typeof campaigns.$inferSelect) {
+    if (!campaign.senderIds?.length) return 0;
+    const rows=await this.infra.db.select({id:senderAccounts.id}).from(senderAccounts)
+      .where(and(eq(senderAccounts.workspaceId,campaign.workspaceId),eq(senderAccounts.isActive,true),
+        inArray(senderAccounts.id,campaign.senderIds),
+        campaign.ownerId ? executiveGrant(campaign.workspaceId,campaign.ownerId,'sender',senderAccounts.id) : undefined));
+    return rows.length;
+  }
 
   async opened(workspaceId:string, ownerId?:string, cursor?:string) {
     return (await this.infra.pool.query(`
@@ -66,6 +76,7 @@ export class CampaignsService {
           id: campaignRecipients.id,
           leadId: campaignRecipients.leadId,
           status: campaignRecipients.status,
+          scheduledSendAt: campaignRecipients.scheduledSendAt,
           nextAttemptAt: campaignRecipients.nextAttemptAt,
           waitReason: campaignRecipients.waitReason,
           sentAt: campaignRecipients.sentAt,
@@ -101,13 +112,15 @@ export class CampaignsService {
       FROM tracking_events WHERE workspace_id=$1 AND campaign_id=$2 AND recipient_id=ANY($3::uuid[])
       GROUP BY recipient_id`,[workspaceId,campaignId,recipients.map(r=>r.id)]);
     const byRecipient=new Map(counts.rows.map(r=>[r.recipient_id,r]));
-    const status = campaign.status === 'running' && queueState.pending > 0
+    const enabledSenderCount=await this.activeSenders(campaign);
+    const status = campaign.status === 'running' && !enabledSenderCount ? 'needs_attention' : campaign.status === 'running' && queueState.pending > 0
       ? queueState.blocked > 0 ? 'needs_attention'
         : queueState.quota_waiting > 0 ? 'waiting_for_quota' : campaign.status
       : campaign.status;
     return {
       ...campaign,
       status,
+      enabledSenderCount,
       pendingCount: queueState.pending,
       skippedCount: queueState.skipped,
       failedCount: queueState.failed,
@@ -390,6 +403,7 @@ export class CampaignsService {
       .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
     if (!campaign) throw new NotFoundException('Campaign not found');
 
+    if (!await this.activeSenders(campaign)) throw new BadRequestException('Enable an assigned sender before launching.');
     const [launched] = await this.infra.db
       .update(campaigns)
       .set({ status: 'running', startedAt: new Date(), dispatchCompletedAt: null })
@@ -435,6 +449,12 @@ export class CampaignsService {
   }
 
   async setStatus(workspaceId: string, campaignId: string, status: 'paused' | 'running' | 'cancelled', ownerId?: string) {
+    if(status==='running'){
+      const [campaign]=await this.infra.db.select().from(campaigns).where(and(eq(campaigns.workspaceId,workspaceId),
+        eq(campaigns.id,campaignId),ownerId?eq(campaigns.ownerId,ownerId):undefined));
+      if(!campaign)throw new NotFoundException('Campaign not found');
+      if(!await this.activeSenders(campaign))throw new BadRequestException('Enable an assigned sender before resuming.');
+    }
     const [updated] = await this.infra.db
       .update(campaigns)
       .set({ status, nextReconcileAt: null })
@@ -497,6 +517,32 @@ export class CampaignsController {
   @Get()
   list(@WorkspaceMemberParam() member: WorkspaceMember) {
     return this.service.findAll(member.workspaceId, executiveOwner(member));
+  }
+
+  @Post('check-addresses')
+  async checkAddresses(@Body() body:unknown) {
+    const {emails}=parseWithZod(z.object({emails:z.array(z.string().trim().toLowerCase().max(320)).min(1).max(20)}),body);
+    const resolver=new Resolver({timeout:2000,tries:2});
+    const checks=new Map<string,Promise<string>>();
+    async function check(domain:string) {
+      try {
+        const mx=await resolver.resolveMx(domain);
+        if(mx.some(r=>r.exchange && r.exchange!=='.'))return 'Mail domain verified';
+        return mx.length?'Invalid: domain rejects mail':'Unknown: no MX record';
+      } catch(error) {
+        const code=(error as NodeJS.ErrnoException).code;
+        if(code==='ENOTFOUND')return 'Invalid: domain not found';
+        if(code==='ENODATA')return 'Unknown: no MX record';
+        return 'Unknown: DNS lookup failed';
+      }
+    }
+    return Promise.all(emails.map(async email=>{
+      if(!z.string().email().max(254).safeParse(email).success || email.split('@')[0].length>64)
+        return {email,result:'Invalid email format'};
+      const domain=email.split('@')[1];
+      if(!checks.has(domain))checks.set(domain,check(domain));
+      return {email,result:await checks.get(domain)};
+    }));
   }
 
   @Get('opened-unanswered')

@@ -132,6 +132,7 @@ export interface TemplateRecord {
 }
 
 export interface CampaignRecipientRecord {
+  waitReason?:string; nextAttemptAt?:string; scheduledSendAt?:string;
   id: string;
   leadEmail: string;
   leadName: string;
@@ -144,6 +145,7 @@ export interface CampaignRecipientRecord {
 }
 
 export interface CampaignRecord {
+  enabledSenderCount?:number; pendingCount?:number; failedCount?:number; skippedCount?:number;
   followParent?:string;
   id: string;
   name: string;
@@ -269,7 +271,7 @@ export function mapLead(r: ApiLead): LeadRecord {
   };
 }
 
-function mapSender(r: {
+export function mapSender(r: {
   spfOk?: boolean; dmarcOk?: boolean;
   id: string;
   provider: string;
@@ -316,6 +318,7 @@ export function mapCampaign(r: Record<string, unknown>): CampaignRecord {
     )
       ? String(r.status)
       : 'draft') as CampaignRecord['status'],
+    enabledSenderCount:typeof r.enabledSenderCount==="number"?r.enabledSenderCount:undefined, pendingCount:num(r.pendingCount), failedCount:num(r.failedCount), skippedCount:num(r.skippedCount),
     followParent: r.followParent ? String(r.followParent) : undefined,
     templateId: String(r.templateId ?? ''),
     audienceMode: r.audienceMode === 'live' ? 'live' : r.audienceMode === 'manual' ? 'manual' : 'snapshot',
@@ -345,6 +348,7 @@ export function mapCampaign(r: Record<string, unknown>): CampaignRecord {
       sub5sBursts: 0,
     },
     recipients: Array.isArray(r.recipients) ? r.recipients.map((item: Record<string, unknown>) => ({
+      waitReason:String(item.waitReason??""),nextAttemptAt:String(item.nextAttemptAt??""),scheduledSendAt:String(item.scheduledSendAt??""),
       openCount: Number(item.openCount ?? 0), clickCount: Number(item.clickCount ?? 0), filteredCount: Number(item.filteredCount ?? 0),
       id: String(item.id), leadEmail: String(item.email ?? ''), leadName: String(item.firstName ?? ''), company: String(item.company ?? ''), senderEmail: String(item.senderEmail ?? ''), status: String(item.status) as CampaignRecipientRecord['status'], sentAt: item.sentAt ? String(item.sentAt) : null,
     })) : [],
@@ -507,6 +511,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const updateCampaignStatus = async (id: string, status: CampaignRecord['status']) => {
     const current = campaigns.find(c=>c.id===id);
     if (!current) return;
+    if(status==='running' && current.enabledSenderCount===0){ window.alert('Enable an assigned sender in Senders & Warmup, then refresh campaigns.'); return; }
     const action = status === 'running' ? (current.status === 'draft' ? 'launch' : 'resume')
       : status === 'completed' ? 'complete' : status === 'paused' ? 'pause' : 'cancel';
     if (action === 'complete' && !window.confirm('Mark this campaign complete? This permanently stops future enrollment and pending sends. Emails already being submitted may finish.')) return;

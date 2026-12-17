@@ -35,7 +35,7 @@ export class WorkspaceGuard implements CanActivate {
       const csv = (req.method === 'GET' && path === '/api/v1/leads/import/template') ||
         (req.method === 'GET' && /^\/api\/v1\/leads\/import\/csv\/[0-9a-f-]{36}(?:\/report)?$/i.test(path)) ||
         (req.method === 'POST' && ['/api/v1/leads/import/csv', '/api/v1/leads/import/csv/preview', '/api/v1/leads/import/csv/upload'].includes(path));
-      const campaign = (req.method === 'GET' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/messages$/i.test(path)) || (req.method==='POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/sequence$/i.test(path)) || (['GET', 'POST'].includes(req.method) && path === '/api/v1/campaigns') ||
+      const campaign = (req.method==='POST' && path==='/api/v1/campaigns/check-addresses') || (req.method === 'GET' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/messages$/i.test(path)) || (req.method==='POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/sequence$/i.test(path)) || (['GET', 'POST'].includes(req.method) && path === '/api/v1/campaigns') ||
         (req.method === 'GET' && ['/api/v1/campaigns/resources','/api/v1/campaigns/opened-unanswered'].includes(path)) ||
         (['GET', 'PATCH'].includes(req.method) && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}$/i.test(path)) ||
         (req.method === 'POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/(?:recipients|launch|resume|pause|cancel|complete)$/i.test(path));

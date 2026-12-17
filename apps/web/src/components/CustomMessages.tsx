@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { apiFetch } from '../lib/api';
 import { createPortal } from 'react-dom';
 import { RecipientEditor, ready, type Message } from './RecipientEditor';
 import { Button, Input } from './ui';
@@ -15,6 +16,24 @@ export function CustomMessages({value, change, contacts}: {
   const [draft, edit] = useState<Message | null>(null);
   const [original, select] = useState('');
   const [error, report] = useState('');
+  const [checks,setChecks]=useState<Record<string,string>>({});
+  const [checking,setChecking]=useState(false);
+  const [progress,setProgress]=useState('');
+  async function verify(emails:string[]){
+    if(checking)return;
+    setChecking(true);
+    setProgress('');
+    try {
+      for(let i=0;i<emails.length;i+=20){
+        const results=await apiFetch<{email:string;result:string}[]>('/campaigns/check-addresses',{
+          method:'POST',body:JSON.stringify({emails:emails.slice(i,i+20)})
+        });
+        setChecks(prev=>({...prev,...Object.fromEntries(results.map(row=>[row.email,row.result]))}));
+        setProgress('Checked '+(i+results.length)+' of '+emails.length);
+      }
+    } catch {setProgress('Could not finish verification. Retry.');}
+    finally {setChecking(false);}
+  }
   const dialog = useRef<HTMLDialogElement>(null);
   const open = !!draft;
   useEffect(() => {
@@ -57,6 +76,8 @@ export function CustomMessages({value, change, contacts}: {
     </header>
     {!!value.length && <>
       <div className="flex flex-wrap items-center gap-2 px-4 pb-3">
+        <Button type="button" size="sm" variant="outline" disabled={checking} onClick={()=>verify(value.map(m=>m.email))}>Verify all emails</Button>
+        <span role="status">{progress}</span>
         <Input className="min-w-0 flex-1" type="search" aria-label="Search recipients" placeholder="Search email or subject" value={query} onChange={e=>{search(e.target.value);go(0);}}/>
         <Button type="button" size="sm" variant="outline" aria-pressed={pending} onClick={()=>{filter(!pending);go(0);}}>{pending?'Show all':'Unfinished ('+unfinished+')'}</Button>
       </div>
@@ -64,6 +85,7 @@ export function CustomMessages({value, change, contacts}: {
         {rows.slice(current*20,current*20+20).map(m=><li key={m.email} className="flex items-center gap-3 border-t px-4 py-3">
           <button type="button" className="min-w-0 flex-1 text-left" aria-haspopup="dialog" aria-label={'Edit message for '+m.email} onClick={()=>start(m)}>
             <strong className="block truncate font-medium">{m.email}</strong>
+            {checks[m.email] && <span className="block text-xs font-medium">{checks[m.email]}</span>}
             <span className="block truncate text-xs text-muted-foreground">{m.subject || 'Write a message'}</span>
           </button>
           <span className="text-xs">{ready(m)?'Ready':'Draft'}</span>
@@ -86,6 +108,11 @@ export function CustomMessages({value, change, contacts}: {
         <div className="space-y-3 border-b p-4">
           <h2 id="recipient-title" className="text-lg font-semibold">{original?'Edit recipient':'Add recipient'}</h2>
           <label className="block">Email address<Input autoFocus required type="email" value={draft.email} onChange={e=>edit({...draft,email:e.target.value})}/></label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={!draft.email.trim() || checking} onClick={()=>verify([draft.email])}>{checking?'Checking…':'Verify email'}</Button>
+            <span role="status">{checks[draft.email.trim().toLowerCase()] ?? (progress.startsWith('Could')?progress:'')}</span>
+          </div>
+          <p className="text-xs text-muted-foreground">Checks format and domain mail records. This cannot confirm the individual inbox exists.</p>
           <p className="text-xs text-muted-foreground">New addresses are saved to workspace contacts when you save the campaign.</p>
         </div>
         <RecipientEditor compact rows={[draft]} change={items=>edit(items[0])}/>

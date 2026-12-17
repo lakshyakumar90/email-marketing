@@ -57,7 +57,7 @@ import {
 import { CampaignGrantsDialog } from './CampaignGrantsDialog';
 import { apiFetch, viewUser } from '../lib/api';
 import {
-  mapCampaign,
+  mapCampaign, mapSender,
   loadWorkspaceContacts,
   useWorkspace, useListCounts,
   type CampaignRecord,
@@ -90,7 +90,7 @@ const DELAY_PRESETS = [
 export function CampaignsView() {
   const {
     campaigns,
-    setCampaigns,
+    setCampaigns, setSenders, setTemplates,
     templates,
     lists,
     senders,
@@ -98,7 +98,42 @@ export function CampaignsView() {
     updateCampaignDelay,
     enrollRecipientsInCampaign,
   } = useWorkspace();
-  const masterCounts=useListCounts();
+  const [refreshing,setRefreshing]=useState(false);
+  const [refreshNote,setRefreshNote]=useState('');
+  const [revision,setRevision]=useState(0);
+  const masterCounts=useListCounts(revision);
+  async function refreshCampaigns(){
+    if(refreshing)return;
+    setRefreshing(true);
+    setRefreshNote('');
+    try {
+      const [rows,accounts,designs]=await Promise.all([
+        apiFetch<Record<string,unknown>[]>('/campaigns'),
+        apiFetch<Parameters<typeof mapSender>[0][]>('/senders'),
+        apiFetch<typeof templates>('/templates'),
+      ]);
+      setCampaigns(rows.map(mapCampaign));
+      setSenders(accounts.map(mapSender));
+      setTemplates(designs);
+      setRevision(n=>n+1);
+      setRefreshNote('Updated '+new Date().toLocaleTimeString());
+    } catch {setRefreshNote('Refresh failed. Showing previous data.');}
+    finally {setRefreshing(false);}
+  }
+  const refreshControl=<div className="flex items-center gap-2">
+    <span role="status" className="text-xs text-muted-foreground">{refreshNote}</span>
+    <Button type="button" size="sm" variant="outline" disabled={refreshing} onClick={refreshCampaigns}>{refreshing?'Refreshing…':'Refresh campaigns'}</Button>
+  </div>;
+  function queueNote(c:CampaignRecord){
+    if(['completed','cancelled'].includes(c.status)) return null;
+    if(c.enabledSenderCount===0) return <p className="mt-1 text-sm font-medium text-amber-700 dark:text-amber-400">
+      No enabled sender. {c.senderIds.every(id=>senders.some(s=>s.id===id && !s.isActive)) && c.senderIds.length>0?'All assigned mailboxes are paused.':'Check sender access.'}{' '}
+      <Link className="underline" to={'/senders'+scope} onClick={e=>e.stopPropagation()}>Manage senders</Link>
+    </p>;
+    if(c.status==='waiting_for_quota')return <p className="text-sm">Waiting for mailbox quota to reset.</p>;
+    if(c.status==='needs_attention')return <p className="text-sm">Delivery blocked. Check recipient details.</p>;
+    return null;
+  }
 
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedCampaignId = searchParams.get('campaign');
@@ -415,6 +450,7 @@ export function CampaignsView() {
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2 xl:max-w-[32rem]">
+            {refreshControl}
             {selectedCampaign.audienceMode==='live' && selectedCampaign.templateId && ['running','waiting_for_quota','needs_attention','paused'].includes(selectedCampaign.status) &&
               <Button variant="outline" size="sm" onClick={()=>updateCampaignStatus(selectedCampaign.id,'completed')}>Mark complete</Button>}
             {selectedCampaign.templateId && !['completed','cancelled'].includes(selectedCampaign.status) && (
@@ -451,6 +487,10 @@ export function CampaignsView() {
           </div>
         </div>
 
+        <section aria-label="Delivery status" className="rounded-lg border p-3 text-sm">
+          {selectedCampaign.enabledSenderCount ?? campaignSenders.filter(s=>s?.isActive).length} enabled senders · {selectedCampaign.pendingCount ?? 0} queued · {selectedCampaign.failedCount ?? 0} failed or under review · {selectedCampaign.skippedCount ?? 0} skipped
+          {queueNote(selectedCampaign)}
+        </section>
         {/* Campaign KPI Summary */}
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
           <Card>
@@ -517,7 +557,7 @@ export function CampaignsView() {
         </div>
 
         {/* Campaign Detail Tabs */}
-        {!selectedCampaign.templateId && <><SavedMessages id={selectedCampaign.id}/><SequencePanel id={selectedCampaign.id}/></>}
+        {!selectedCampaign.templateId && <><SavedMessages key={"saved"+revision} id={selectedCampaign.id}/><SequencePanel key={"sequence"+revision} id={selectedCampaign.id}/></>}
         <OpenedList />
         <Tabs defaultValue="recipients" className="space-y-4">
           <TabsList>
@@ -578,6 +618,14 @@ export function CampaignsView() {
                               >
                                 {rec.status}
                               </Badge>
+                              {rec.status==='queued' && <span className="text-xs text-muted-foreground">
+                                {selectedCampaign.status==='paused'?'Campaign paused':selectedCampaign.enabledSenderCount===0?'No enabled sender':
+                                  ({sender_unavailable:selectedCampaign.followParent?'Original sender or inbox sync unavailable':'Sender unavailable',
+                                    template_unavailable:'Template unavailable',mailbox_quota:'Mailbox quota reached',smtp_retry:'Temporary mail provider error'} as Record<string,string>)[rec.waitReason??''] ??
+                                  (rec.scheduledSendAt && Date.parse(rec.scheduledSendAt)>Date.now()?'Scheduled':'Waiting for dispatch')}
+                                {selectedCampaign.status!=='paused' && (rec.nextAttemptAt || rec.scheduledSendAt) && Date.parse(rec.nextAttemptAt || rec.scheduledSendAt!)>Date.now() &&
+                                  ' · Next attempt '+new Date(rec.nextAttemptAt || rec.scheduledSendAt!).toLocaleString()}
+                              </span>}
 
                             </div>
                           </TableCell>
@@ -898,6 +946,7 @@ export function CampaignsView() {
             </div>
 
             <div className="space-y-2">
+              {!senders.some(s=>s.isActive && selectedSenderIds.includes(s.id)) && <p role="status" className="text-sm">Select an enabled sender to launch. <Link className="underline" to={'/senders'+scope}>Manage senders</Link></p>}
               <Label>Rotating Sender Accounts ({selectedSenderIds.length} selected)</Label>
               <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
                 {senders.map((snd) => (
@@ -972,6 +1021,7 @@ export function CampaignsView() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          {refreshControl}
           <CampaignGrantsDialog />
           {mode!=='custom' && <Button size="sm" onClick={()=>navigate('/campaigns/bulk/new'+scope)}><Plus size={16}/>New bulk campaign</Button>}
           {mode!=='bulk' && <Button size="sm" variant={custom?'default':'outline'} onClick={()=>navigate('/campaigns/custom/new'+scope)}><Plus size={16}/>New custom campaign</Button>}
@@ -1064,6 +1114,7 @@ export function CampaignsView() {
                         >
                           {c.status}
                         </Badge>
+                        {queueNote(c)}
                       </TableCell>
                       <TableCell
                         className="text-xs text-muted-foreground"

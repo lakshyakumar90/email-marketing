@@ -9,7 +9,7 @@ import { Button, Card, CardContent, Input, Label, Textarea } from '../components
 import { apiFetch } from '../lib/api';
 
 interface Resource { id: string; label: string }
-interface Campaign { audienceMode?:string; followParent?:string;templateId?:string; id: string; name: string; status: string; sentCount: number; totalRecipients: number; nextSendAt?: string }
+interface Campaign { enabledSenderCount?:number; audienceMode?:string; followParent?:string;templateId?:string; id: string; name: string; status: string; sentCount: number; totalRecipients: number; nextSendAt?: string }
 interface Reply { id: string; subject: string; fromEmail: string; bodyText: string; isRead: boolean }
 
 export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
@@ -104,6 +104,10 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
       {error && <p role="alert" className="text-destructive">{error}</p>}
       {mode === 'campaigns' ? (
         <>
+          <Button type="button" variant="outline" disabled={busy} onClick={async()=>{
+            setBusy(true);setError('');
+            try {await reload();} catch {setError('Refresh failed.');} finally {setBusy(false);}
+          }}>Refresh campaigns</Button>
           <nav className="flex gap-2" aria-label="Campaign type">
             {['Bulk campaigns','Custom campaigns'].map((label,i)=><Button key={label} variant={custom===!!i?'default':'outline'} onClick={()=>{
               if(custom===!!i || (messages?.length && !confirm('Discard unsaved messages?')))return;
@@ -144,6 +148,7 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
           {campaigns.filter(item=>!!item.followParent===followTab && !item.templateId===custom).map(item => (
             <Card key={item.id}><CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
               <div><h2 className="font-medium">{item.name}</h2>{!item.templateId&&<SequencePanel id={item.id}/>}
+                {item.enabledSenderCount===0 && !['completed','cancelled'].includes(item.status) && <p role="status">No enabled sender. Ask an administrator to enable an assigned mailbox.</p>}
                 <p className="text-sm text-muted-foreground">{item.status} · {item.sentCount}/{item.totalRecipients} sent
                   {item.nextSendAt && <> · Next {new Date(item.nextSendAt).toLocaleString()}</>}</p></div>
               <div className="flex flex-wrap gap-2">
