@@ -1,0 +1,6 @@
+backups/
+.env.*
+!.env.production.example
+initial/
+*.dump
+*.partial

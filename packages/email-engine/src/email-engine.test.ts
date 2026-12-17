@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { classifyTrackingEvent } from './bot-classifier';
-import { validateEmailPreSend } from './email-validator';
+import { isBounceMessage, validateEmailPreSend } from './email-validator';
 import { buildBusinessSlug, extractDomain, renderPersonalization } from './personalizer';
 import { calculateWindowDelayMs } from './schedule-window';
 import { resolveSpintax } from './spintax';
@@ -84,6 +84,49 @@ describe('@mailforge/email-engine RFC 8058 unsubscribe, schedule windows & hygie
 
     const valid = await validateEmailPreSend('founder@acme-web.io', { checkMx: false });
     expect(valid.safeToSend).toBe(true);
+
+    const nullMx = await validateEmailPreSend('info@dcrconstruction.com', {
+      checkMx: true,
+      resolveMxFn: async () => [{ exchange: '.', priority: 0 }],
+    });
+    expect(nullMx.safeToSend).toBe(false);
+    expect(nullMx.reason).toBe('missing_mx_record');
+
+    const nxDomain = await validateEmailPreSend('info@calgaryfurnitureemporium.com', {
+      checkMx: true,
+      resolveMxFn: async () => {
+        const err = new Error('queryMx ENOTFOUND') as NodeJS.ErrnoException;
+        err.code = 'ENOTFOUND';
+        throw err;
+      },
+    });
+    expect(nxDomain.safeToSend).toBe(false);
+    expect(nxDomain.reason).toBe('missing_mx_record');
+
+    const validMx = await validateEmailPreSend('founder@acme-web.io', {
+      checkMx: true,
+      resolveMxFn: async () => [{ exchange: 'mx1.acme-web.io', priority: 10 }],
+    });
+    expect(validMx.safeToSend).toBe(true);
+    expect(validMx.hasMxRecord).toBe(true);
+  });
+
+  it('detects mailer-daemon DSN bounce notifications without flagging real replies', () => {
+    expect(
+      isBounceMessage({
+        fromEmail: 'mailer-daemon@googlemail.com',
+        subject: 'Delivery Status Notification (Failure)',
+        bodyText: "** Address not found ** Your message wasn't delivered to info@ezroofhouston.com",
+      }),
+    ).toBe(true);
+
+    expect(
+      isBounceMessage({
+        fromEmail: 'sarah@acme.io',
+        subject: 'Re: Quick question',
+        bodyText: 'Thanks for reaching out, let us chat next week.',
+      }),
+    ).toBe(false);
   });
 });
 

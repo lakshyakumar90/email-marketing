@@ -23,6 +23,7 @@ import {
   injectUnsubscribeFooter,
   renderPersonalization,
   resolveSpintax,
+  validateEmailPreSend,
 } from '@mailforge/email-engine';
 import { createEmailProvider, SmtpRejectionError } from '@mailforge/providers';
 import {
@@ -218,6 +219,50 @@ export function createEmailSendWorker(providerFactory = createEmailProvider) {
       if (suppression.some(entry => [address, `@${address.split('@')[1]}`].includes(entry.pattern.toLowerCase()))) {
         await db.update(campaignRecipients).set({ status: 'skipped', errorMessage: 'Recipient suppressed' })
           .where(and(eq(campaignRecipients.id, recipient.id), eq(campaignRecipients.status, 'queued')));
+        return;
+      }
+
+      const verifyCacheKey = `verify:email:${address}`;
+      let verification: { safeToSend: boolean; reason: string | null } | null = null;
+      try {
+        const cached = await mailboxRedis.get(verifyCacheKey);
+        if (cached) verification = JSON.parse(cached) as { safeToSend: boolean; reason: string | null };
+      } catch {
+        // Ignore Redis cache read errors and run live verification
+      }
+      if (!verification) {
+        const report = await validateEmailPreSend(address, { checkMx: true, verifySmtp: true });
+        verification = { safeToSend: report.safeToSend, reason: report.reason };
+        try {
+          const ttl = report.safeToSend ? 86_400 : 7 * 86_400;
+          await mailboxRedis.set(verifyCacheKey, JSON.stringify(verification), 'EX', ttl);
+        } catch {
+          // Ignore Redis cache write errors
+        }
+      }
+      if (!verification.safeToSend) {
+        const reason = verification.reason ?? 'invalid_email';
+        const permanentReasons = new Set([
+          'invalid_syntax',
+          'disposable_domain',
+          'missing_mx_record',
+          'mailbox_not_found',
+        ]);
+        await db.transaction(async tx => {
+          await tx.update(campaignRecipients)
+            .set({ status: 'skipped', errorMessage: `Verification failed: ${reason}` })
+            .where(and(eq(campaignRecipients.id, recipient.id), eq(campaignRecipients.status, 'queued')));
+          if (permanentReasons.has(reason)) {
+            await tx.update(leads)
+              .set({ status: 'bounced', updatedAt: new Date() })
+              .where(and(eq(leads.id, lead.id), eq(leads.workspaceId, workspaceId)));
+            await tx.insert(suppressionEntries).values({
+              workspaceId,
+              pattern: address,
+              reason: 'hard_bounce',
+            }).onConflictDoNothing();
+          }
+        });
         return;
       }
 

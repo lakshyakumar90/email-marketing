@@ -21,6 +21,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   Switch,
   Textarea,
 } from '../components/ui';
@@ -37,7 +38,23 @@ const CATEGORY_LABELS: Record<ReplyThreadRecord['category'], string> = {
   out_of_office: 'Out of Office',
   not_interested: 'Not Interested',
   unsubscribe: 'Unsubscribe',
+  uncategorized: 'Uncategorized',
 };
+
+const ASSIGNABLE_CATEGORIES = ['interested', 'out_of_office', 'not_interested', 'unsubscribe'] as const;
+
+function formatReplyTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  const now = new Date();
+  const sameDay =
+    parsed.getFullYear() === now.getFullYear() &&
+    parsed.getMonth() === now.getMonth() &&
+    parsed.getDate() === now.getDate();
+  return sameDay
+    ? parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : parsed.toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
 
 export function UniboxView() {
   const navigate = useNavigate();
@@ -51,6 +68,8 @@ export function UniboxView() {
     setSenders,
     warmupPlans,
     apiConnected,
+    isLoading,
+    isRefreshing,
   } = useWorkspace();
 
   const [search, setSearch] = useState('');
@@ -272,9 +291,9 @@ export function UniboxView() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Categories</SelectItem>
-              {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
+              {ASSIGNABLE_CATEGORIES.map((k) => (
                 <SelectItem key={k} value={k}>
-                  {label}
+                  {CATEGORY_LABELS[k]}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -309,7 +328,24 @@ export function UniboxView() {
           </div>
 
           <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto">
-            {filteredReplies.length === 0 ? (
+            {(isLoading || (isRefreshing && filteredReplies.length === 0)) ? (
+              <div className="divide-y divide-border">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div key={idx} className="space-y-2.5 px-4 py-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Skeleton className="h-4 w-36" />
+                      <Skeleton className="h-3 w-16" />
+                    </div>
+                    <Skeleton className="h-3.5 w-48" />
+                    <Skeleton className="h-3 w-full" />
+                    <div className="flex gap-1.5 pt-0.5">
+                      <Skeleton className="h-4 w-20 rounded-full" />
+                      <Skeleton className="h-4 w-24 rounded-full" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : filteredReplies.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center p-8 text-center text-muted-foreground">
                 <Inbox className="mb-2 h-6 w-6 opacity-40" />
                 <p className="text-sm">No replies match your filters.</p>
@@ -317,6 +353,7 @@ export function UniboxView() {
             ) : (
               filteredReplies.map((thread) => {
                 const isSelected = activeThread?.id === thread.id;
+                const categoryLabel = CATEGORY_LABELS[thread.category] ?? 'Uncategorized';
                 return (
                   <button
                     key={thread.id}
@@ -343,7 +380,7 @@ export function UniboxView() {
                         </span>
                       </div>
                       <span className="shrink-0 text-[11px] text-muted-foreground">
-                        {thread.receivedAt.slice(5)}
+                        {formatReplyTimestamp(thread.receivedAt)}
                       </span>
                     </div>
 
@@ -365,11 +402,13 @@ export function UniboxView() {
                         }
                         className="text-[10px]"
                       >
-                        {CATEGORY_LABELS[thread.category]}
+                        {categoryLabel}
                       </Badge>
-                      <Badge variant="outline" className="max-w-[160px] truncate text-[10px]">
-                        {thread.campaignName}
-                      </Badge>
+                      {thread.campaignName && (
+                        <Badge variant="outline" className="max-w-[160px] truncate text-[10px]">
+                          {thread.campaignName}
+                        </Badge>
+                      )}
                     </div>
                   </button>
                 );
@@ -380,7 +419,24 @@ export function UniboxView() {
 
         {/* Right Full-Height Conversation Pane */}
         <div className="flex min-h-0 min-w-0 flex-col bg-background lg:col-span-8">
-          {!activeThread ? (
+          {isLoading ? (
+            <div className="flex flex-1 flex-col gap-6 p-6">
+              <div className="flex items-center justify-between border-b border-border pb-4">
+                <div className="space-y-2">
+                  <Skeleton className="h-5 w-48" />
+                  <Skeleton className="h-3.5 w-64" />
+                </div>
+                <div className="flex gap-2">
+                  <Skeleton className="h-8 w-32" />
+                  <Skeleton className="h-8 w-24" />
+                </div>
+              </div>
+              <div className="flex-1 space-y-4">
+                <Skeleton className="h-28 w-2/3 rounded-xl" />
+                <Skeleton className="ml-auto h-20 w-1/2 rounded-xl" />
+              </div>
+            </div>
+          ) : !activeThread ? (
             <div className="flex flex-1 flex-col items-center justify-center p-10 text-muted-foreground">
               <MailOpen className="mb-2 h-8 w-8 opacity-40" />
               <p className="text-sm">Select a conversation to read and reply.</p>
@@ -401,11 +457,18 @@ export function UniboxView() {
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span>{activeThread.company}</span>
-                    <span>·</span>
-                    <span>Campaign: {activeThread.campaignName}</span>
-                    <span>·</span>
-                    <span>Template: {activeThread.templateName}</span>
+                    {[
+                      activeThread.company,
+                      activeThread.campaignName ? `Campaign: ${activeThread.campaignName}` : '',
+                      activeThread.templateName ? `Template: ${activeThread.templateName}` : '',
+                    ]
+                      .filter(Boolean)
+                      .map((item, idx) => (
+                        <React.Fragment key={item}>
+                          {idx > 0 && <span>·</span>}
+                          <span>{item}</span>
+                        </React.Fragment>
+                      ))}
                   </div>
                 </div>
 
@@ -421,9 +484,9 @@ export function UniboxView() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
+                        {ASSIGNABLE_CATEGORIES.map((k) => (
                           <SelectItem key={k} value={k}>
-                            {label}
+                            {CATEGORY_LABELS[k]}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -476,7 +539,7 @@ export function UniboxView() {
                               <Clock className="h-3 w-3" /> Priority #1 · Next Day
                             </Badge>
                           )}
-                          <span>{msg.sentAt}</span>
+                          <span>{formatReplyTimestamp(msg.sentAt)}</span>
                         </span>
                       </div>
                       {(() => {

@@ -1,0 +1,5 @@
+# Install in /etc/cron.d/chimpmail only after commissioning.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+17 2 * * * root cd /opt/chimpmail/deploy/chimpmail && flock -n /run/chimpmail.lock sh backup.sh 2>&1 | logger -t chimpmail-backup
+*/10 * * * * root cd /opt/chimpmail/deploy/chimpmail && timeout 90 sh healthcheck.sh 2>&1 | logger -t chimpmail-health
+31 3 1 * * root cd /opt/chimpmail/deploy/chimpmail && flock -n /run/chimpmail.lock sh partitions.sh 2>&1 | logger -t chimpmail-partitions

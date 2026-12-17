@@ -1,7 +1,8 @@
-import { campaignRecipients, campaigns, replies, senderAccounts } from '@mailforge/db';
+import { campaignRecipients, campaigns, leads, replies, senderAccounts, suppressionEntries } from '@mailforge/db';
+import { isBounceMessage } from '@mailforge/email-engine';
 import { QUEUE_NAMES } from '@mailforge/shared';
 import { Worker, type Job } from 'bullmq';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { bullConnection, db } from '../config';
 
 export function createWarmupTickWorker() {
@@ -49,6 +50,39 @@ export function createReplySyncWorker() {
         : [];
 
       if (!recipient) return;
+      if (isBounceMessage({ fromEmail: data.fromEmail, subject: data.subject, bodyText: data.bodyText })) {
+        await tx
+          .update(campaignRecipients)
+          .set({ status: 'bounced', errorMessage: (data.subject || 'Delivery failed (DSN bounce)').slice(0, 500) })
+          .where(eq(campaignRecipients.id, recipient.id));
+
+        if (recipient.status !== 'bounced') {
+          await tx
+            .update(campaigns)
+            .set({ bounceCount: sql`${campaigns.bounceCount} + 1` })
+            .where(eq(campaigns.id, recipient.campaignId));
+        }
+
+        if (recipient.leadId) {
+          const [lead] = await tx
+            .update(leads)
+            .set({ status: 'bounced', updatedAt: new Date() })
+            .where(and(eq(leads.id, recipient.leadId), eq(leads.workspaceId, data.workspaceId)))
+            .returning({ email: leads.email });
+          if (lead?.email) {
+            await tx
+              .insert(suppressionEntries)
+              .values({
+                workspaceId: data.workspaceId,
+                pattern: lead.email.trim().toLowerCase(),
+                reason: 'hard_bounce',
+              })
+              .onConflictDoNothing();
+          }
+        }
+        return;
+      }
+
       let campaignId: string | null = null;
       let templateId: string | null = null;
 

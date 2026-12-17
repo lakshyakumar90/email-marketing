@@ -8,6 +8,7 @@ import {
   Inbox,
   LayoutDashboard,
   Moon,
+  RefreshCw,
   Rocket,
   Sun,
   Users,
@@ -82,7 +83,7 @@ export function App() {
     return () => abort.abort();
   }, [active]);
   const { theme, toggleTheme } = useTheme();
-  const { replies, campaigns } = useWorkspace();
+  const { replies, campaigns, isRefreshing, lastRefreshedAt, refreshWorkspace } = useWorkspace();
 
   const [logoutError, setLogoutError] = React.useState(false);
   const signOut = async () => {
@@ -107,6 +108,16 @@ export function App() {
           onChange={event => setActive(event.target.value as NavKey)}>
           {NAV_ITEMS.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
         </select>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => void refreshWorkspace()}
+          disabled={isRefreshing}
+          title="Refresh workspace"
+          aria-label="Refresh workspace"
+        >
+          <RefreshCw className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
+        </Button>
         <Button variant="ghost" size="sm" onClick={() => void signOut()}>Sign out</Button>
       </header>
       {logoutError && <p role="alert" className="px-4 text-sm text-destructive md:hidden">Could not sign out.</p>}
@@ -187,30 +198,54 @@ export function App() {
           isFullViewportView ? 'overflow-hidden' : 'overflow-y-auto overscroll-contain',
         )}
       >
-        {active !== 'accounts' && active !== 'suppression' && (
-          <div className="flex shrink-0 flex-wrap items-center gap-3 border-b bg-card px-5 py-2 text-sm">
-            <label htmlFor="executive-filter" className="font-medium">Executive</label>
-            <select id="executive-filter" value={viewUser} className="h-9 max-w-full rounded-md border bg-background px-3"
-              onChange={e => {
-                const url = new URL(window.location.href);
-                if (e.target.value) url.searchParams.set('viewUser', e.target.value);
-                else url.searchParams.delete('viewUser');
-                window.location.assign(url.href);
-              }}>
-              <option value="">All users</option>
-              {viewUser && !members.some(m => m.id === viewUser) && <option value={viewUser}>Selected executive</option>}
-              {members.map(m => <option key={m.id} value={m.id}>{m.name} · {m.email}{m.disabledAt ? ' (disabled)' : ''}</option>)}
-            </select>
-            <span className="text-xs text-muted-foreground">
-              {filterError ? 'Could not load executives.' : !viewUser ? 'Workspace-wide view' :
-                active === 'lead' ? 'Marked by this executive' :
-                active === 'templates' || active === 'senders' ? 'Granted access · edits affect everyone using the resource' :
-                active === 'leads' ? 'Contacts and new imports belong to this executive' :
-                active === 'campaigns' ? 'New campaigns use only this executive’s contacts' :
-                'Campaigns owned by this executive'}
-            </span>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b bg-card px-5 py-2 text-sm">
+          <div className="flex flex-wrap items-center gap-3">
+            {active !== 'accounts' && active !== 'suppression' ? (
+              <>
+                <label htmlFor="executive-filter" className="font-medium">Executive</label>
+                <select id="executive-filter" value={viewUser} className="h-9 max-w-full rounded-md border bg-background px-3"
+                  onChange={e => {
+                    const url = new URL(window.location.href);
+                    if (e.target.value) url.searchParams.set('viewUser', e.target.value);
+                    else url.searchParams.delete('viewUser');
+                    window.location.assign(url.href);
+                  }}>
+                  <option value="">All users</option>
+                  {viewUser && !members.some(m => m.id === viewUser) && <option value={viewUser}>Selected executive</option>}
+                  {members.map(m => <option key={m.id} value={m.id}>{m.name} · {m.email}{m.disabledAt ? ' (disabled)' : ''}</option>)}
+                </select>
+                <span className="text-xs text-muted-foreground">
+                  {filterError ? 'Could not load executives.' : !viewUser ? 'Workspace-wide view' :
+                    active === 'lead' ? 'Marked by this executive' :
+                    active === 'templates' || active === 'senders' ? 'Granted access · edits affect everyone using the resource' :
+                    active === 'leads' ? 'Contacts and new imports belong to this executive' :
+                    active === 'campaigns' ? 'New campaigns use only this executive’s contacts' :
+                    'Campaigns owned by this executive'}
+                </span>
+              </>
+            ) : (
+              <span className="font-medium text-foreground">{pageName}</span>
+            )}
           </div>
-        )}
+          <div className="flex items-center gap-2.5">
+            {lastRefreshedAt && (
+              <span className="hidden text-xs text-muted-foreground sm:inline">
+                Updated {lastRefreshedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void refreshWorkspace()}
+              disabled={isRefreshing}
+              title="Refresh workspace data"
+              aria-label="Refresh workspace data"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', isRefreshing && 'animate-spin')} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+            </Button>
+          </div>
+        </div>
         {isFullViewportView ? (
           <div className="flex h-full w-full min-h-0 flex-1 flex-col">
             {active === 'templates' && <TemplateStudioView />}

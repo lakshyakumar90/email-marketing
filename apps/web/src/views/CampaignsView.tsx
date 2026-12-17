@@ -42,6 +42,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   Switch,
   Table,
   TableBody,
@@ -95,6 +96,7 @@ export function CampaignsView() {
     templates,
     lists,
     senders,
+    isLoading,
     updateCampaignStatus,
     updateCampaignDelay,
     enrollRecipientsInCampaign,
@@ -605,20 +607,29 @@ export function CampaignsView() {
                             {rec.senderEmail}
                           </TableCell>
                           <TableCell>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <Badge
                                 variant={
                                   rec.status === 'replied'
                                     ? 'success'
-                                    : rec.status === 'clicked' || rec.status === 'opened'
+                                    : rec.status === 'clicked' || rec.status === 'opened' || rec.status === 'delivered'
                                       ? 'info'
-                                      : rec.status === 'bounced' || rec.status === 'unsubscribed'
+                                      : rec.status === 'bounced' || rec.status === 'unsubscribed' || rec.status === 'failed'
                                         ? 'destructive'
-                                        : 'secondary'
+                                        : rec.status === 'skipped' || rec.status === 'needs_review'
+                                          ? 'warning'
+                                          : rec.status === 'queued'
+                                            ? 'outline'
+                                            : 'secondary'
                                 }
                               >
-                                {rec.status}
+                                {rec.status.replace(/_/g, ' ')}
                               </Badge>
+                              {rec.errorMessage && rec.status !== 'queued' && (
+                                <span className="text-xs text-muted-foreground" title={rec.errorMessage}>
+                                  {rec.errorMessage}
+                                </span>
+                              )}
                               {rec.status==='queued' && <span className="text-xs text-muted-foreground">
                                 {selectedCampaign.status==='paused'?'Campaign paused':selectedCampaign.enabledSenderCount===0?'No enabled sender':
                                   ({sender_unavailable:selectedCampaign.followParent?'Original sender or inbox sync unavailable':'Sender unavailable',
@@ -631,7 +642,11 @@ export function CampaignsView() {
                             </div>
                           </TableCell>
                           <TableCell>{rec.openCount ?? 0}</TableCell><TableCell>{rec.clickCount ?? 0}</TableCell><TableCell>{rec.filteredCount ?? 0}</TableCell><TableCell className="text-xs text-muted-foreground">
-                            {rec.sentAt ?? 'Queued'}
+                            {rec.sentAt
+                              ? new Date(rec.sentAt).toLocaleString()
+                              : rec.status === 'queued'
+                                ? 'Queued'
+                                : rec.status.replace(/_/g, ' ')}
                           </TableCell>
                         </TableRow>
                       ))
@@ -1087,13 +1102,22 @@ export function CampaignsView() {
                 <TableHead className="text-right">Open %</TableHead>
                 <TableHead className="text-right">Click %</TableHead>
                 <TableHead className="text-right">Reply %</TableHead>
+                <TableHead className="text-right">Unsub</TableHead>
                 <TableHead className="text-right">Controls</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filteredCampaigns.length === 0 ? (
+              {isLoading ? (
+                Array.from({ length: 4 }).map((_, idx) => (
+                  <TableRow key={idx}>
+                    <TableCell colSpan={9} className="py-3">
+                      <Skeleton className="h-8 w-full" />
+                    </TableCell>
+                  </TableRow>
+                ))
+              ) : filteredCampaigns.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                  <TableCell colSpan={9} className="py-12 text-center text-muted-foreground">
                     No campaigns found.
                   </TableCell>
                 </TableRow>
@@ -1156,6 +1180,12 @@ export function CampaignsView() {
                         onClick={() => openCampaignDetail(c)}
                       >
                         {pct(c.replyCount, c.sentCount)}
+                      </TableCell>
+                      <TableCell
+                        className="text-right font-medium text-muted-foreground"
+                        onClick={() => openCampaignDetail(c)}
+                      >
+                        {c.unsubscribeCount}
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-1.5">

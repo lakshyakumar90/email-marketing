@@ -1,0 +1,11 @@
+chimpmail.store, www.chimpmail.store {
+    redir https://app.chimpmail.store{uri} 302
+}
+api.chimpmail.store {
+    header >Cache-Control "private, no-store"
+    reverse_proxy api:4000
+}
+track.chimpmail.store {
+    header >Cache-Control "no-store"
+    reverse_proxy tracking:4001
+}

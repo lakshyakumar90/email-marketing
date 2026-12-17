@@ -71,6 +71,34 @@
   }
 }
 
+@keyframes mailforge-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    hsl(var(--foreground) / 0.06) 50%,
+    transparent 100%
+  );
+  animation: mailforge-shimmer 1.4s infinite ease-in-out;
+}
+
 /* Rich document editor styling */
 .doc-editor-canvas {
   outline: none;

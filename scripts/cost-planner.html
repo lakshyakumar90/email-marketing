@@ -1,0 +1,17 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MailForge cost planner</title>
+<style>body{font:17px/1.5 system-ui;margin:5vh auto;padding:1rem;max-width:650px;background:#10262b;color:#eefafa}label,p{display:flex;justify-content:space-between;gap:1rem;margin:.7rem 0}input{width:8rem;font:inherit;text-align:right;padding:.2em;border-radius:5px}output{display:block;font-size:2rem;color:#85ecd0}small{color:#c2d9da}a{color:inherit}</style>
+<small>MAILFORGE / AWS MUMBAI</small><h1>Monthly cost planner</h1>
+<form id="plan"></form><hr><div id="bill"></div>
+<small>USD estimates. Enter your own exchange rate and applicable tax. Extras are a budget allowance. Add domain, mailbox and overage costs there. Assumes SES pay as you go and no credits. The data estimate uses decimal KB per message. Check <a href="https://aws.amazon.com/lightsail/pricing/">Lightsail</a> and <a href="https://aws.amazon.com/ses/pricing/">SES rates</a> before purchase.</small>
+<script>
+const form=document.querySelector('form')
+const fields=['SES recipients per month','Billable KB per recipient','Server ($)','Managed PostgreSQL ($)','Extras ($)','INR per USD','Tax (%)']
+form.innerHTML=fields.map((f,i)=>'<label>'+f+'<input type="number" step="any" min="0" value="'+[100000,32,24,30,5,90,0][i]+'"></label>').join('')
+function update(){
+ const [n,k,s,d,x,r,t]=Array.from(form.elements,e=>Math.max(0,+e.value))
+ const send=n/10000,data=n*k*.12/1e6,base=s+d+x,total=(base+send+data)*(1+t/100)
+ document.querySelector('#bill').innerHTML=['Hosting and extras','Sending','Data','Estimated tax'].map((f,i)=>'<p>'+f+'<b>$'+[base,send,data,total-base-send-data][i].toFixed(2)+'</b></p>').join('')+'<output>$'+total.toFixed(2)+' / ₹'+Math.round(total*r).toLocaleString('en-IN')+'</output>'
+}
+form.oninput=update
+update()
+</script></html>

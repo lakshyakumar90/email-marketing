@@ -1,5 +1,5 @@
 import { normalizeContactColumns } from '../../../../packages/shared/src/csv';
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiFetch } from './api';
 
 export function contactName(contact: { firstName?: string | null; lastName?: string | null; customFields?: Record<string, unknown> }) {
@@ -138,7 +138,8 @@ export interface CampaignRecipientRecord {
   leadName: string;
   company: string;
   senderEmail: string;
-  status: 'sent' | 'opened' | 'clicked' | 'replied' | 'bounced' | 'queued' | 'unsubscribed';
+  status: 'sent' | 'delivered' | 'opened' | 'clicked' | 'replied' | 'bounced' | 'queued' | 'unsubscribed' | 'skipped' | 'failed' | 'needs_review';
+  errorMessage?: string;
   sentAt: string | null;
   openCount?: number; clickCount?: number; filteredCount?: number;
   botFiltered?: boolean;
@@ -203,7 +204,7 @@ export interface ReplyThreadRecord {
   senderEmail: string;
   subject: string;
   snippet: string;
-  category: 'interested' | 'out_of_office' | 'not_interested' | 'unsubscribe';
+  category: 'interested' | 'out_of_office' | 'not_interested' | 'unsubscribe' | 'uncategorized';
   receivedAt: string;
   isRead: boolean;
   readRevision?: number;
@@ -228,9 +229,8 @@ export function getSenderEffectiveCap(
   return Math.min(sender.dailyLimit, dayCap);
 }
 
-export const DEFAULT_UNSUBSCRIBE_FOOTER = `<div data-mailforge-unsubscribe="true" style="margin-top:32px;padding-top:20px;border-top:1px solid #e5e5e5;text-align:center;font-family:'DM Sans',-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.5;color:#737373;">
-  <p style="margin:0 0 10px 0;">Don't want to receive these emails anymore? You can opt out in one click.</p>
-  <a href="{{unsubscribe_url}}" style="display:inline-block;padding:6px 14px;border:1px solid #d4d4d4;border-radius:6px;color:#404040;text-decoration:none;font-weight:500;font-size:12px;">Unsubscribe</a>
+export const DEFAULT_UNSUBSCRIBE_FOOTER = `<div data-mailforge-unsubscribe="true" style="margin-top:20px;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:11px;line-height:1.4;color:#94a3b8;">
+  <a href="{{unsubscribe_url}}" style="color:#94a3b8;text-decoration:underline;font-size:11px;">Unsubscribe</a>
 </div>`;
 
 export type ApiLead = {
@@ -350,7 +350,7 @@ export function mapCampaign(r: Record<string, unknown>): CampaignRecord {
     recipients: Array.isArray(r.recipients) ? r.recipients.map((item: Record<string, unknown>) => ({
       waitReason:String(item.waitReason??""),nextAttemptAt:String(item.nextAttemptAt??""),scheduledSendAt:String(item.scheduledSendAt??""),
       openCount: Number(item.openCount ?? 0), clickCount: Number(item.clickCount ?? 0), filteredCount: Number(item.filteredCount ?? 0),
-      id: String(item.id), leadEmail: String(item.email ?? ''), leadName: String(item.firstName ?? ''), company: String(item.company ?? ''), senderEmail: String(item.senderEmail ?? ''), status: String(item.status) as CampaignRecipientRecord['status'], sentAt: item.sentAt ? String(item.sentAt) : null,
+      id: String(item.id), leadEmail: String(item.email ?? ''), leadName: String(item.firstName ?? ''), company: String(item.company ?? ''), senderEmail: String(item.senderEmail ?? ''), status: String(item.status) as CampaignRecipientRecord['status'], errorMessage: item.errorMessage ? String(item.errorMessage) : undefined, sentAt: item.sentAt ? String(item.sentAt) : null,
     })) : [],
   };
 }
@@ -377,6 +377,10 @@ async function loadApiData<T>(path: string, fallback: T): Promise<T> {
 
 interface WorkspaceContextValue {
   apiConnected: boolean;
+  isLoading: boolean;
+  isRefreshing: boolean;
+  lastRefreshedAt: Date | null;
+  refreshWorkspace: () => Promise<void>;
   leads: LeadRecord[];
   setLeads: React.Dispatch<React.SetStateAction<LeadRecord[]>>;
   customLeadColumns: string[];
@@ -405,6 +409,9 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [apiConnected, setApiConnected] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
   const [leads, setLeads] = useState<LeadRecord[]>([]);
   const [customLeadColumns, setCustomLeadColumns] = useState<string[]>([]);
   const [lists, setLists] = useState<ListRecord[]>([]);
@@ -443,44 +450,61 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   };
   const [suppressions, setSuppressions] = useState<SuppressionRecord[]>([]);
 
+  const mountedRef = useRef(true);
   useEffect(() => {
-    let cancelled = false;
-    async function hydrate() {
-      const [leadsRes, listsRes, sendersRes, plansRes, templatesRes, campaignsRes, repliesRes, suppRes] =
-        await Promise.all([
-          loadApiData<{ items: ApiLead[] }>('/leads?limit=50', { items: [] }),
-          loadApiData<Array<{ id: string; name: string; description: string | null; leadCount: number }>>('/lists', []),
-          loadApiData<Array<Parameters<typeof mapSender>[0]>>('/senders', []),
-          loadApiData<ApiWarmupPlan[]>('/warmup-plans', []),
-          loadApiData<Array<TemplateRecord>>('/templates', []),
-          loadApiData<Array<Record<string, unknown>>>('/campaigns', []),
-          loadApiData<ReplyThreadRecord[]>('/unibox/replies', []),
-          loadApiData<SuppressionRecord[]>('/suppression', []),
-        ]);
-      if (cancelled) return;
-      setLeads((leadsRes.items ?? []).map(mapLead));
-      const columns = new Set<string>();
-      (leadsRes.items ?? []).forEach((lead) =>
-        Object.keys(lead.customFields ?? {}).forEach((key) => columns.add(key)),
-      );
-      const savedColumns = await loadApiData<string[] | null>("/leads/columns", null);
-      setCustomLeadColumns(normalizeContactColumns(savedColumns ?? [...columns]));
-      setLists(
-        listsRes.map((l) => ({ leadCount:l.leadCount, id: l.id, name: l.name, description: l.description ?? '' })),
-      );
-      setSenders(sendersRes.map(mapSender));
-      setWarmupPlans(plansRes.map(mapWarmupPlan));
-      setTemplates(templatesRes);
-      setCampaigns(campaignsRes.map(mapCampaign));
-      setReplies(repliesRes);
-      setSuppressions(suppRes);
-      setApiConnected(true);
-    }
-    void hydrate();
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
     };
   }, []);
+
+  const hydrateWorkspace = useCallback(async () => {
+    const [leadsRes, listsRes, sendersRes, plansRes, templatesRes, campaignsRes, repliesRes, suppRes, savedColumns] =
+      await Promise.all([
+        loadApiData<{ items: ApiLead[] }>('/leads?limit=50', { items: [] }),
+        loadApiData<Array<{ id: string; name: string; description: string | null; leadCount: number }>>('/lists', []),
+        loadApiData<Array<Parameters<typeof mapSender>[0]>>('/senders', []),
+        loadApiData<ApiWarmupPlan[]>('/warmup-plans', []),
+        loadApiData<Array<TemplateRecord>>('/templates', []),
+        loadApiData<Array<Record<string, unknown>>>('/campaigns', []),
+        loadApiData<ReplyThreadRecord[]>('/unibox/replies', []),
+        loadApiData<SuppressionRecord[]>('/suppression', []),
+        loadApiData<string[] | null>('/leads/columns', null),
+      ]);
+    if (!mountedRef.current) return;
+    setLeads((leadsRes.items ?? []).map(mapLead));
+    const columns = new Set<string>();
+    (leadsRes.items ?? []).forEach((lead) =>
+      Object.keys(lead.customFields ?? {}).forEach((key) => columns.add(key)),
+    );
+    setCustomLeadColumns(normalizeContactColumns(savedColumns ?? [...columns]));
+    setLists(
+      listsRes.map((l) => ({ leadCount: l.leadCount, id: l.id, name: l.name, description: l.description ?? '' })),
+    );
+    setSenders(sendersRes.map(mapSender));
+    setWarmupPlans(plansRes.map(mapWarmupPlan));
+    setTemplates(templatesRes);
+    setCampaigns(campaignsRes.map(mapCampaign));
+    setReplies(repliesRes);
+    setSuppressions(suppRes);
+    setApiConnected(true);
+    setIsLoading(false);
+    setLastRefreshedAt(new Date());
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await hydrateWorkspace();
+    } finally {
+      if (mountedRef.current) setIsRefreshing(false);
+    }
+  }, [hydrateWorkspace, isRefreshing]);
+
+  useEffect(() => {
+    void hydrateWorkspace();
+  }, [hydrateWorkspace]);
 
   useEffect(() => {
     let cancelled = false;
@@ -558,6 +582,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     <WorkspaceContext.Provider
       value={{
         apiConnected,
+        isLoading,
+        isRefreshing,
+        lastRefreshedAt,
+        refreshWorkspace,
         leads,
         setLeads,
         customLeadColumns,

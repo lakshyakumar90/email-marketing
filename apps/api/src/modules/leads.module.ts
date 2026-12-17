@@ -32,6 +32,7 @@ import {
   users,
   workspaces,
 } from '@mailforge/db';
+import { validateEmailPreSend } from '@mailforge/email-engine';
 import {
   CreateLeadSchema,
   CursorPaginationSchema,
@@ -158,6 +159,10 @@ export class LeadsService {
   async create(member: WorkspaceMember, dto: CreateLeadDto) {
     const workspaceId = member.workspaceId;
     const email = normalizeEmailAddress(dto.email);
+    const validation = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
+    if (!validation.safeToSend) {
+      throw new BadRequestException(`Email verification failed: ${validation.reason ?? 'invalid_email'}`);
+    }
     if (member.role === 'executive' && dto.ownerId && dto.ownerId !== member.id) {
       throw new ForbiddenException('Executives can only create contacts in their own master list');
     }
@@ -257,6 +262,10 @@ export class LeadsService {
       let nextEmail = existing.email;
       if (rawEmail !== undefined) {
         nextEmail = normalizeEmailAddress(rawEmail);
+        const validation = await validateEmailPreSend(nextEmail, { checkMx: process.env.NODE_ENV !== 'test' });
+        if (!validation.safeToSend) {
+          throw new BadRequestException(`Email verification failed: ${validation.reason ?? 'invalid_email'}`);
+        }
         nextIdentityId = await this.resolveCanonicalIdentity(tx, nextEmail);
         if (nextIdentityId !== existing.identityId) {
           const [collision] = await tx

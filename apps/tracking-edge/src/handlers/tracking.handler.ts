@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { campaignRecipients, campaigns, trackingEvents } from '@mailforge/db';
 import { classifyTrackingEvent, type TrackingTokenPayload } from '@mailforge/email-engine';
 import { hashIpAddress } from '@mailforge/shared';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db, getClientIp, redis, TRANSPARENT_1X1_GIF } from '../runtime';
 
 export async function handleTrackingEvent(
@@ -78,6 +78,13 @@ export async function handleTrackingEvent(
       )
       .where(eq(campaigns.id, payload.cid));
 
+    if (!verdict.isBot) {
+      await db
+        .update(campaignRecipients)
+        .set({ status: 'opened' })
+        .where(and(eq(campaignRecipients.id, payload.rid), inArray(campaignRecipients.status, ['sent', 'delivered'])));
+    }
+
     res.writeHead(200, {
       'Content-Type': 'image/gif',
       'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
@@ -97,6 +104,13 @@ export async function handleTrackingEvent(
           : { humanClickCount: sql`${campaigns.humanClickCount} + 1` },
       )
       .where(eq(campaigns.id, payload.cid));
+
+    if (!verdict.isBot) {
+      await db
+        .update(campaignRecipients)
+        .set({ status: 'clicked' })
+        .where(and(eq(campaignRecipients.id, payload.rid), inArray(campaignRecipients.status, ['sent', 'delivered', 'opened'])));
+    }
 
     res.writeHead(302, { Location: payload.url });
     res.end();

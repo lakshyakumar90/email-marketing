@@ -71,7 +71,10 @@ export class UniboxAnalyticsService {
     ownerId?: string,
     campaignOwner?: string,
   ) {
-    const conditions = [eq(replies.workspaceId, workspaceId)];
+    const conditions = [
+      eq(replies.workspaceId, workspaceId),
+      sql`lower(${replies.fromEmail}) NOT LIKE 'mailer-daemon@%' AND lower(${replies.fromEmail}) NOT LIKE 'mail-daemon@%' AND lower(${replies.fromEmail}) NOT LIKE 'postmaster@%'`,
+    ];
     if (ownerId) conditions.push(executiveReplyScope(workspaceId, ownerId));
     if (campaignOwner) conditions.push(sql`EXISTS (SELECT 1 FROM campaigns c
       WHERE c.id = ${replies.campaignId} AND c.workspace_id = ${workspaceId} AND c.owner_id = ${campaignOwner})`);
@@ -92,18 +95,59 @@ export class UniboxAnalyticsService {
     }
 
     const rows = await this.infra.db
-      .select({ reply: replies, state: replyReadStates })
+      .select({
+        reply: replies,
+        state: replyReadStates,
+        leadFirstName: leads.firstName,
+        leadLastName: leads.lastName,
+        leadCompany: leads.company,
+        leadCustomFields: leads.customFields,
+        campaignName: campaigns.name,
+        templateName: templates.name,
+        senderEmail: senderAccounts.fromEmail,
+      })
       .from(replies)
       .leftJoin(replyReadStates, and(
         eq(replyReadStates.workspaceId, workspaceId),
         eq(replyReadStates.userId, userId),
         eq(replyReadStates.replyId, replies.id),
       ))
+      .leftJoin(leads, and(eq(leads.id, replies.leadId), eq(leads.workspaceId, workspaceId)))
+      .leftJoin(campaigns, and(eq(campaigns.id, replies.campaignId), eq(campaigns.workspaceId, workspaceId)))
+      .leftJoin(templates, and(eq(templates.id, replies.templateId), eq(templates.workspaceId, workspaceId)))
+      .leftJoin(senderAccounts, and(eq(senderAccounts.id, replies.senderId), eq(senderAccounts.workspaceId, workspaceId)))
       .where(and(...conditions))
       .orderBy(desc(replies.receivedAt))
       .limit(100);
-    const senders = await this.infra.db.select().from(senderAccounts).where(eq(senderAccounts.workspaceId, workspaceId));
-    return rows.map(({ reply: row, state }) => ({...row, isRead: state?.isRead ?? false, readRevision: state?.revision ?? 0, leadName: row.fromEmail, company: '', campaignName: '', templateName: '', senderEmail: senders.find(s => s.id === row.senderId)?.fromEmail ?? '', snippet: row.bodyText?.slice(0, 160) ?? '', messages: [{id: row.id, direction: 'inbound', sender: row.fromEmail, body: row.bodyText ?? '', sentAt: row.receivedAt}]}));
+
+    return rows.map(({
+      reply: row,
+      state,
+      leadFirstName,
+      leadLastName,
+      leadCompany,
+      leadCustomFields,
+      campaignName,
+      templateName,
+      senderEmail,
+    }) => {
+      const full = leadCustomFields?.full_name;
+      const computedName = typeof full === 'string' && full.trim()
+        ? full.trim()
+        : [leadFirstName, leadLastName].filter(Boolean).join(' ').trim();
+      return {
+        ...row,
+        isRead: state?.isRead ?? false,
+        readRevision: state?.revision ?? 0,
+        leadName: computedName || row.fromEmail,
+        company: leadCompany ?? '',
+        campaignName: campaignName ?? '',
+        templateName: templateName ?? '',
+        senderEmail: senderEmail ?? '',
+        snippet: row.bodyText?.slice(0, 160) ?? '',
+        messages: [{ id: row.id, direction: 'inbound', sender: row.fromEmail, body: row.bodyText ?? '', sentAt: row.receivedAt }],
+      };
+    });
   }
 
   async qualifyLead(workspaceId: string, userId: string, replyId: string, interested = false, ownerId?: string) {
@@ -499,13 +543,29 @@ export class UniboxAnalyticsService {
       .from(campaigns)
       .where(and(eq(campaigns.workspaceId, workspaceId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
 
+    const [unsubAgg] = await this.infra.db
+      .select({
+        unsubscribes: sql<number>`count(DISTINCT ${trackingEvents.recipientId})::int`,
+      })
+      .from(trackingEvents)
+      .innerJoin(campaigns, eq(campaigns.id, trackingEvents.campaignId))
+      .where(and(
+        eq(trackingEvents.workspaceId, workspaceId),
+        eq(campaigns.workspaceId, workspaceId),
+        eq(trackingEvents.eventType, 'unsubscribe'),
+        ownerId ? eq(campaigns.ownerId, ownerId) : undefined,
+      ));
+
     const sent = agg?.totalSent ?? 0;
+    const unsubscribes = unsubAgg?.unsubscribes ?? 0;
     return {
       ...agg,
+      unsubscribes,
       verifiedOpenRate: sent ? Number(((agg.humanOpens / sent) * 100).toFixed(2)) : 0,
       verifiedClickRate: sent ? Number(((agg.humanClicks / sent) * 100).toFixed(2)) : 0,
       replyRate: sent ? Number(((agg.replies / sent) * 100).toFixed(2)) : 0,
       bounceRate: sent ? Number(((agg.bounces / sent) * 100).toFixed(2)) : 0,
+      unsubscribeRate: sent ? Number(((unsubscribes / sent) * 100).toFixed(2)) : 0,
       filteredBotEvents: (agg?.botOpens ?? 0) + (agg?.botClicks ?? 0),
     };
   }

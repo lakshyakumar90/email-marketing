@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'node:http';
-import { leads, suppressionEntries, trackingEvents } from '@mailforge/db';
+import { campaignRecipients, leads, suppressionEntries, trackingEvents } from '@mailforge/db';
 import type { TrackingTokenPayload } from '@mailforge/email-engine';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../runtime';
@@ -28,6 +28,11 @@ export async function handleUnsubscribe(
       })
       .onConflictDoNothing();
   }
+
+  await db
+    .update(campaignRecipients)
+    .set({ status: 'unsubscribed' })
+    .where(and(eq(campaignRecipients.id, payload.rid), eq(campaignRecipients.campaignId, payload.cid)));
 
   await db.insert(trackingEvents).values({
     workspaceId: payload.wid,

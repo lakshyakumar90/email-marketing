@@ -12,6 +12,21 @@ services:
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./packages/db/sql/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./packages/db/sql/002_recipient_step.sql:/docker-entrypoint-initdb.d/02_recipient_step.sql:ro
+      - ./packages/db/sql/003_reply_read_states.sql:/docker-entrypoint-initdb.d/03_reply_read_states.sql:ro
+      - ./packages/db/sql/004_mailbox_send_ledger.sql:/docker-entrypoint-initdb.d/04_mailbox_send_ledger.sql:ro
+      - ./packages/db/sql/005_qualified_leads.sql:/docker-entrypoint-initdb.d/05_qualified_leads.sql:ro
+      - ./packages/db/sql/006_csv_imports.sql:/docker-entrypoint-initdb.d/06_csv_imports.sql:ro
+      - ./packages/db/sql/007_qualification_history.sql:/docker-entrypoint-initdb.d/07_qualification_history.sql:ro
+      - ./packages/db/sql/008_csv_import_reports.sql:/docker-entrypoint-initdb.d/08_csv_import_reports.sql:ro
+      - ./packages/db/sql/009_better_auth.sql:/docker-entrypoint-initdb.d/09_better_auth.sql:ro
+      - ./packages/db/sql/010_workspace_ownership.sql:/docker-entrypoint-initdb.d/10_workspace_ownership.sql:ro
+      - ./packages/db/sql/011_grants_and_dispatch.sql:/docker-entrypoint-initdb.d/11_grants_and_dispatch.sql:ro
+      - ./packages/db/sql/012_smtp_retry.sql:/docker-entrypoint-initdb.d/12_smtp_retry.sql:ro
+      - ./packages/db/sql/013_contact_template_lookup.sql:/docker-entrypoint-initdb.d/13_contact_template_lookup.sql:ro
+      - ./packages/db/sql/014_master_contacts_bulk_sending.sql:/docker-entrypoint-initdb.d/14_master_contacts_bulk_sending.sql:ro
+      - ./packages/db/sql/015_due.sql:/docker-entrypoint-initdb.d/15_due.sql:ro
+      - ./packages/db/sql/016_pacing.sql:/docker-entrypoint-initdb.d/16_pacing.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mailforge}"]
       interval: 5s

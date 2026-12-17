@@ -76,6 +76,7 @@ export class CampaignsService {
           id: campaignRecipients.id,
           leadId: campaignRecipients.leadId,
           status: campaignRecipients.status,
+          errorMessage: campaignRecipients.errorMessage,
           scheduledSendAt: campaignRecipients.scheduledSendAt,
           nextAttemptAt: campaignRecipients.nextAttemptAt,
           waitReason: campaignRecipients.waitReason,
@@ -95,7 +96,11 @@ export class CampaignsService {
         .limit(100),
     ]);
 
-    const metrics = await this.infra.pool.query(`SELECT count(DISTINCT recipient_id) FILTER (WHERE event_type='open' AND classification='human')::int AS opens, count(DISTINCT recipient_id) FILTER (WHERE event_type='click' AND classification='human')::int AS clicks FROM tracking_events WHERE campaign_id=$1`, [campaignId]);
+    const metrics = await this.infra.pool.query(`SELECT
+      count(DISTINCT recipient_id) FILTER (WHERE event_type='open' AND classification='human')::int AS opens,
+      count(DISTINCT recipient_id) FILTER (WHERE event_type='click' AND classification='human')::int AS clicks,
+      count(DISTINCT recipient_id) FILTER (WHERE event_type='unsubscribe')::int AS unsubscribes
+      FROM tracking_events WHERE campaign_id=$1`, [campaignId]);
     const { rows: [queueState] } = await this.infra.pool.query(`
       SELECT count(*) FILTER (WHERE status = 'queued')::integer AS pending,
         count(*) FILTER (WHERE status = 'skipped')::integer AS skipped,
@@ -129,6 +134,7 @@ export class CampaignsService {
       totalHumanClickCount: campaign.humanClickCount,
       humanOpenCount: metrics.rows[0].opens,
       humanClickCount: metrics.rows[0].clicks,
+      unsubscribeCount: metrics.rows[0].unsubscribes,
       template: template ?? null,
       recipients: recipients.map(recipient=>({...recipient,openCount:0,clickCount:0,filteredCount:0,...byRecipient.get(recipient.id)})),
     };

@@ -1,0 +1,17 @@
+# MailForge rollout for sequences and inbound mail
+
+Stop all writers. Back up the database and apply 017_custom.sql and 018_sequences.sql in order after 016. Index builds can block writers. Deploy API and workers together. Never downgrade just the worker. Validate on an empty migrated database named mailforge_workflow_test_sequences on loopback. Set DATABASE_URL to that disposable database and run node apps/worker/sequence-acceptance.cjs after building. It creates synthetic rows and mocks queues. Use a separate disposable mailforge_workflow_test_accounts for the account acceptance script.
+
+The template workflow remains separate. Import existing contacts before using the custom form. Use Email, Subject, Message, Follow Up 1, Follow Up 2, Follow Up 3, Follow Up 4 and Follow Up 5. Enable scheduling and add the desired number of steps. Each step is a snapshot created after the previous campaign completes. Delays run from each recipient's preceding send, so an overdue step can become eligible immediately after completion. Pause or cancel the active child to stop future steps. Test suppression, reply arrival, stale sync and quota exhaustion before connecting external mail.
+
+## AWS
+
+Use separate restricted SNS topics per workspace with only authorized AWS SES publishers. Set topic SignatureVersion to 2 and disable raw delivery. On the API set SES_TOPIC_WORKSPACES to a JSON object mapping each allowed AWS topic ARN to its workspace UUID before subscribing the HTTPS endpoint /api/v1/webhooks/ses/sns. Configure SES receipt rules for the reply addresses with the SNS action and Base64 encoding. Configure the outbound configuration set to publish delivery, complaint and bounce notifications. Confirm exact reply-to address matching. SES SNS email-size limits apply. Use an S3 ingestion path before depending on attachment-heavy replies.
+
+For automatic SES follow-ups only, configure SES_INBOUND_PROBE_TOKEN with a unique random secret of at least 32 characters. A separate monitored sender must send a probe through the real inbound path to each distinct return mailbox with subject MailForge probe followed by a space and that token. Keep the token out of campaign content and logs. The health marker expires after 120 seconds. Verify probe delivery and delayed reply processing with isolated mailboxes first. Without a probe leave SES automatic follow-ups disabled. Match notification and mail region settings. Inspect SNS failed deliveries and replay from the dead-letter queue.
+
+## Operations
+
+Configure DKIM_SELECTORS on the API with comma-separated selectors. A DNS result does not prove signing or alignment. Review sender health and export report data in Dashboard. Warnings use a 2% bounce rate after 50 sends and flag any reported complaint. These are local review thresholds. Complaint feedback is incomplete across providers.
+
+Set MAILBOX_SYNC_CONCURRENCY on workers (default 8, maximum 32). Keep Redis private, persistent and configured with noeviction. Test a sustained 20 submissions per second with a local SMTP sink, 100,000 recipients and representative concurrency before sizing production. Track oldest queued job, provider throttling, failed jobs, stale mailbox count, database pool wait, storage growth, replication lag and backup restores. Use one scheduler until failover tests pass. The current polling and per-campaign summary queries require measurement before onboarding thousands of accounts.
