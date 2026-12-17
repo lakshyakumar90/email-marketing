@@ -66,7 +66,9 @@ export function App() {
   const pageName = NAV_ITEMS.find(item=>item.key===active)?.label ?? 'Workspace';
   React.useEffect(()=>{
     document.title = pageName + ' | ChimpMail';
-    document.getElementById('workspace-content')?.focus();
+    const pane=document.getElementById('workspace-content');
+    pane?.scrollTo(0,0);
+    pane?.focus({preventScroll:true});
   },[location.pathname,pageName]);
   const setActive = (key: NavKey) => navigate({pathname: key === 'dashboard' ? '/' : '/' + key, search: location.search});
   const [members, setMembers] = React.useState<Array<{ id: string; name: string; email: string; role: string; disabledAt?: string }>>([]);
@@ -97,7 +99,7 @@ export function App() {
   const isFullViewportView = active === 'unibox' || active === 'templates';
 
   return (
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground font-sans md:flex-row">
+    <div className="fixed inset-0 flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground font-sans md:flex-row">
       <header className="flex shrink-0 items-center gap-3 border-b bg-card px-4 py-3 md:hidden">
         <Brand />
         <select aria-label="Workspace navigation" value={active}
@@ -125,7 +127,7 @@ export function App() {
 
         <Separator />
 
-        <nav aria-label="Workspace" className="flex-1 space-y-1 overflow-y-auto p-3">
+        <nav aria-label="Workspace" className="min-h-0 flex-1 space-y-1 overscroll-contain overflow-y-auto p-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = active === item.key;
@@ -182,7 +184,7 @@ export function App() {
       <main id="workspace-content" tabIndex={-1} aria-label={pageName}
         className={cn(
           'flex min-h-0 min-w-0 flex-1 flex-col bg-background',
-          isFullViewportView ? 'overflow-hidden' : 'overflow-y-auto',
+          isFullViewportView ? 'overflow-hidden' : 'overflow-y-auto overscroll-contain',
         )}
       >
         {active !== 'accounts' && active !== 'suppression' && (

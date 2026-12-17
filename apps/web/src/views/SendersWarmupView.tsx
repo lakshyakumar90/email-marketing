@@ -86,6 +86,12 @@ export function SendersWarmupView() {
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [verifyMessage, setVerifyMessage] = useState<Record<string, string>>({});
 
+  const [tab,setTab]=useState('accounts');
+  const [assigning,setAssigning]=useState(false);
+  const [chosen,choose]=useState<string[]>([]);
+  const [searchSender,searchFor]=useState('');
+  const [pending,setPending]=useState(false);
+  const [notice,notify]=useState('');
   const [planModalOpen, setPlanModalOpen] = useState(false);
   const [planName, setPlanName] = useState('');
   const [planDesc, setPlanDesc] = useState('');
@@ -259,7 +265,43 @@ export function SendersWarmupView() {
     }
   };
 
+  function manageSenders(planId:string) {
+    setActivePlanId(planId);
+    choose(senders.filter(s=>s.warmupPlanId===planId && s.warmupEnabled).map(s=>s.id));
+    notify(''); searchFor(''); setAssigning(true);
+  }
+
+  async function saveAssignments() {
+    if(!activePlan || pending)return;
+    setPending(true); notify('');
+    let failures=0;
+    for(const sender of senders){
+      const enabled=chosen.includes(sender.id);
+      if(enabled===(sender.warmupPlanId===activePlan.id && sender.warmupEnabled))continue;
+      const patch={warmupPlanId:enabled?activePlan.id:null,warmupEnabled:enabled};
+      try {
+        await apiFetch('/senders/'+sender.id,{method:'PATCH',body:JSON.stringify(patch)});
+        setSenders(prev=>prev.map(s=>s.id===sender.id?{...s,...patch,warmupDay:enabled?1:s.warmupDay}:s));
+      } catch { failures++; }
+    }
+    setPending(false);
+    if(failures)notify(failures+' changes failed. Retry to save the remaining changes.');
+    else {setAssigning(false); notify('Sender assignments saved.');}
+  }
+
+  async function saveSchedule(){
+    if(!activePlan)return;
+    setPending(true); notify('');
+    try {
+      const customSchedule=Object.entries(activePlan.daySchedule).map(([day,maxSends])=>({day:Number(day),maxSends}));
+      await apiFetch('/warmup-plans/'+activePlan.id,{method:'PATCH',body:JSON.stringify({customSchedule})});
+      notify('Schedule saved.');
+    } catch {notify('Could not save schedule. Check the daily caps and try again.');}
+    finally {setPending(false);}
+  }
+
   const handleUpdatePlanDay = (planId: string, day: number, raw: string) => {
+    notify("Unsaved schedule changes");
     const digits = sanitizeDigits(raw);
     const parsed = digits === '' ? 0 : Math.min(5000, Number(digits));
     setWarmupPlans((prev) =>
@@ -306,12 +348,12 @@ export function SendersWarmupView() {
         daySchedule,
       });
       setWarmupPlans((prev) => [...prev, created]);
-      setActivePlanId(created.id);
+      setTab('warmup'); manageSenders(created.id);
       setPlanName('');
       setPlanDesc('');
       setPlanModalOpen(false);
     } catch {
-      // Keep the form open if the API is unavailable.
+      notify('Could not create this plan. Check its name and limits.');
     }
   };
 
@@ -352,10 +394,10 @@ export function SendersWarmupView() {
         </div>
       </div>
 
-      <Tabs defaultValue="accounts" className="space-y-5">
-        <TabsList>
+      <Tabs value={tab} onValueChange={setTab} className="space-y-5">
+        <TabsList className="grid h-auto w-full max-w-md grid-cols-2">
           <TabsTrigger value="accounts">
-            <Mail className="h-3.5 w-3.5" /> Sending Accounts ({senders.length})
+            <Mail className="h-3.5 w-3.5" /> Senders ({senders.length})
           </TabsTrigger>
           <TabsTrigger value="warmup">
             <Flame className="h-3.5 w-3.5" /> Warmup Plans ({warmupPlans.length})
@@ -482,11 +524,11 @@ export function SendersWarmupView() {
             <div className="space-y-3 lg:col-span-4">
               {warmupPlans.map((plan) => {
                 const isSelected = activePlan?.id === plan.id;
-                const assignedCount = senders.filter((s) => s.warmupPlanId === plan.id).length;
+                const assignedCount = senders.filter((s) => s.warmupPlanId === plan.id && s.warmupEnabled).length;
                 return (
                   <Card
                     key={plan.id}
-                    onClick={() => setActivePlanId(plan.id)}
+                    onClick={() => {setActivePlanId(plan.id);notify('');}}
                     className={`cursor-pointer transition-all ${
                       isSelected
                         ? 'border-foreground bg-accent/40 ring-1 ring-foreground/20'
@@ -495,7 +537,7 @@ export function SendersWarmupView() {
                   >
                     <CardHeader className="space-y-2 p-5">
                       <div className="flex items-center justify-between gap-2">
-                        <CardTitle className="text-sm font-semibold">{plan.name}</CardTitle>
+                        <CardTitle className="text-sm font-semibold"><button type="button" aria-pressed={isSelected} className="break-all text-left underline-offset-4 hover:underline">{plan.name}</button></CardTitle>
                         <div className="flex items-center gap-1.5">
                           <Badge variant={isSelected ? 'default' : 'secondary'}>
                             {assignedCount} sender{assignedCount === 1 ? '' : 's'}
@@ -540,7 +582,7 @@ export function SendersWarmupView() {
 
             {/* Right Schedule Editor */}
             {activePlan && (
-              <Card className="lg:col-span-8">
+              <Card className="min-w-0 lg:col-span-8">
                 <CardHeader className="space-y-1.5 p-6 pb-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -549,8 +591,13 @@ export function SendersWarmupView() {
                         Click any day box to enter a numeric daily send cap (digits only).
                       </CardDescription>
                     </div>
-                    <Badge variant="outline">14-Day Ramp Schedule</Badge>
+                    <Button disabled={pending} onClick={()=>manageSenders(activePlan.id)}>Manage senders</Button>
                   </div>
+                  <div className="flex flex-wrap gap-2">
+                    {senders.filter(s=>s.warmupEnabled && s.warmupPlanId===activePlan.id).map(s=>
+                      <span key={s.id} className="break-all rounded-md bg-muted px-2 py-1 text-xs">{s.fromEmail} · {s.isActive?'Day '+s.warmupDay:'Paused'}</span>)}
+                  </div>
+                  {!assigning && notice && <p role="status" className="text-sm">{notice}</p>}
                 </CardHeader>
 
                 <CardContent className="space-y-8 p-6 pt-2">
@@ -560,7 +607,7 @@ export function SendersWarmupView() {
                       <span>Daily Volume Progression</span>
                       <span>Peak: {maxDayValue} emails/day</span>
                     </div>
-                    <div className="flex h-40 items-end gap-2.5 pt-2">
+                    <div className="flex h-40 overflow-x-auto items-end gap-2.5 pt-2">
                       {Array.from({ length: 14 }, (_, idx) => {
                         const day = idx + 1;
                         const val = activePlan.daySchedule[day] ?? activePlan.maxDailyLimit;
@@ -592,9 +639,9 @@ export function SendersWarmupView() {
                   {/* Clean Numeric-Only Day Grid (Zero Spinner Arrows) */}
                   <div className="space-y-3">
                     <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      Per-Day Daily Caps
+                      Daily caps · 14 days
                     </div>
-                    <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4 md:grid-cols-7">
+                    <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4 xl:grid-cols-7">
                       {Array.from({ length: 14 }, (_, idx) => {
                         const day = idx + 1;
                         const val = activePlan.daySchedule[day] ?? activePlan.maxDailyLimit;
@@ -628,12 +675,37 @@ export function SendersWarmupView() {
                       })}
                     </div>
                   </div>
+                  <Button disabled={pending} onClick={saveSchedule}>Save schedule</Button>
                 </CardContent>
               </Card>
             )}
           </div>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={assigning} onOpenChange={open=>{if(!pending){setAssigning(open);notify('');}}}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Manage senders · {activePlan?.name}</DialogTitle>
+            <DialogDescription>New assignments start on day 1 and replace any previous plan. Paused accounts stay paused. Unchecking removes the warmup cap.</DialogDescription>
+          </DialogHeader>
+          <Input type="search" aria-label="Search senders" placeholder="Search name or email" value={searchSender} onChange={e=>searchFor(e.target.value)}/>
+          <fieldset disabled={pending} className="max-h-[40dvh] min-w-0 divide-y overflow-y-auto overscroll-contain">
+            <legend className="py-2 text-sm font-medium">{chosen.length} selected</legend>
+            {senders.filter(s=>(s.fromName+' '+s.fromEmail).toLowerCase().includes(searchSender.trim().toLowerCase())).map(s=>
+              <label key={s.id} className="flex cursor-pointer items-center gap-3 py-3 text-sm">
+                <input type="checkbox" className="size-4 shrink-0" checked={chosen.includes(s.id)} onChange={e=>choose(e.target.checked?[...chosen,s.id]:chosen.filter(id=>id!==s.id))}/>
+                <span className="min-w-0 break-all">{s.fromEmail}<small className="block text-muted-foreground">{s.isActive?'Active':'Paused'} · {warmupPlans.find(p=>p.id===s.warmupPlanId)?.name ?? 'No plan'}</small></span>
+              </label>)}
+          </fieldset>
+          {!senders.length && <Button onClick={()=>{setAssigning(false);setSenderModalOpen(true);setWarmupPlanId(activePlanId);}}>Connect sender</Button>}
+          {notice && <p role="alert">{notice}</p>}
+          <DialogFooter>
+            <Button disabled={pending} variant="outline" onClick={()=>setAssigning(false)}>Cancel</Button>
+            <Button disabled={pending || !senders.length} onClick={saveAssignments}>{pending?'Saving…':'Save assignments'}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Connect Sender Account Dialog */}
       <Dialog open={senderModalOpen} onOpenChange={open => { if (!savingSender) { setSenderModalOpen(open); setSenderFile(null); setCredentialSecret(''); setSaveError(''); } }}>
@@ -824,7 +896,7 @@ export function SendersWarmupView() {
 
       {/* New Warmup Plan Dialog */}
       <Dialog open={planModalOpen} onOpenChange={setPlanModalOpen}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Create Custom Warmup Plan</DialogTitle>
             <DialogDescription>
@@ -832,6 +904,7 @@ export function SendersWarmupView() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreatePlan} className="space-y-4">
+            {notice && <p role="status">{notice}</p>}
             <div className="space-y-2">
               <Label htmlFor="wp-name">Plan Name *</Label>
               <Input

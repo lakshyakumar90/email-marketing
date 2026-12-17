@@ -146,7 +146,14 @@ export class SendersWarmupService {
 
   async updateSender(workspaceId: string, id: string, body: unknown) {
     const patch = parseWithZod(z.object({dailyLimit: z.number().int().min(1).max(100000).optional(), isActive: z.boolean().optional(), warmupEnabled: z.boolean().optional(), warmupPlanId: z.string().uuid().nullable().optional()}), body);
-    const [updated] = await this.infra.db.update(senderAccounts).set(patch).where(and(eq(senderAccounts.workspaceId, workspaceId), eq(senderAccounts.id, id))).returning({id: senderAccounts.id});
+    if (patch.warmupPlanId) {
+      const [plan] = await this.infra.db.select({id:warmupPlans.id}).from(warmupPlans)
+        .where(and(eq(warmupPlans.workspaceId,workspaceId),eq(warmupPlans.id,patch.warmupPlanId)));
+      if (!plan) throw new NotFoundException('Warmup plan not found');
+    }
+    const [updated] = await this.infra.db.update(senderAccounts).set({
+      ...patch, ...(patch.warmupPlanId ? {warmupDay:1} : {})
+    }).where(and(eq(senderAccounts.workspaceId, workspaceId), eq(senderAccounts.id, id))).returning({id: senderAccounts.id});
     if (!updated) throw new NotFoundException('Sender account not found');
     return updated;
   }
@@ -191,6 +198,14 @@ export class SendersWarmupService {
     return { ok: true };
   }
 
+  async saveSchedule(workspaceId:string,id:string,body:unknown) {
+    const {customSchedule}=parseWithZod(CreateWarmupPlanSchema.pick({customSchedule:true}).required(),body);
+    const [plan]=await this.infra.db.update(warmupPlans).set({customSchedule})
+      .where(and(eq(warmupPlans.workspaceId,workspaceId),eq(warmupPlans.id,id))).returning();
+    if (!plan) throw new NotFoundException('Warmup plan not found');
+    return plan;
+  }
+
   async deleteWarmupPlan(workspaceId: string, id: string) {
     await this.infra.db
       .delete(warmupPlans)
@@ -232,6 +247,11 @@ export class SendersController {
 @Controller('warmup-plans')
 export class WarmupPlansController {
   constructor(private readonly service: SendersWarmupService) {}
+
+  @Patch(':id')
+  save(@WorkspaceId() wsId:string,@Param('id') id:string,@Body() body:unknown) {
+    return this.service.saveSchedule(wsId,id,body);
+  }
 
   @Get()
   list(@WorkspaceId() wsId: string) {

@@ -24,7 +24,27 @@ export interface LeadRecord {
   createdAt: string;
 }
 
+export function useListCounts(revision=0, importResult?:unknown) {
+  const {setLists}=useWorkspace();
+  const [counts,update]=useState<{active:number;total:number}>();
+  useEffect(()=>{
+    const ctrl=new AbortController();
+    const {signal}=ctrl;
+    void apiFetch<{active:number;total:number}>('/lists/counts',{signal})
+      .then(data=>{if(!signal.aborted)update(data);}).catch(()=>{});
+    void apiFetch<ListRecord[]>('/lists',{signal}).then(rows=>{
+      if(!signal.aborted)setLists(previous=>previous.map(list=>{
+        const row=rows.find(r=>r.id===list.id);
+        return row?{...list,leadCount:row.leadCount}:list;
+      }));
+    }).catch(()=>{});
+    return ()=>ctrl.abort();
+  },[revision,importResult,setLists]);
+  return counts;
+}
+
 export interface ListRecord {
+  leadCount?: number;
   id: string;
   name: string;
   description: string;
@@ -425,7 +445,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const [leadsRes, listsRes, sendersRes, plansRes, templatesRes, campaignsRes, repliesRes, suppRes] =
         await Promise.all([
           loadApiData<{ items: ApiLead[] }>('/leads?limit=50', { items: [] }),
-          loadApiData<Array<{ id: string; name: string; description: string | null }>>('/lists', []),
+          loadApiData<Array<{ id: string; name: string; description: string | null; leadCount: number }>>('/lists', []),
           loadApiData<Array<Parameters<typeof mapSender>[0]>>('/senders', []),
           loadApiData<ApiWarmupPlan[]>('/warmup-plans', []),
           loadApiData<Array<TemplateRecord>>('/templates', []),
@@ -442,7 +462,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const savedColumns = await loadApiData<string[] | null>("/leads/columns", null);
       setCustomLeadColumns(normalizeContactColumns(savedColumns ?? [...columns]));
       setLists(
-        listsRes.map((l) => ({ id: l.id, name: l.name, description: l.description ?? '' })),
+        listsRes.map((l) => ({ leadCount:l.leadCount, id: l.id, name: l.name, description: l.description ?? '' })),
       );
       setSenders(sendersRes.map(mapSender));
       setWarmupPlans(plansRes.map(mapWarmupPlan));

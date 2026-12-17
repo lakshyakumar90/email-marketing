@@ -59,7 +59,7 @@ import { apiFetch, viewUser } from '../lib/api';
 import {
   mapCampaign,
   loadWorkspaceContacts,
-  useWorkspace,
+  useWorkspace, useListCounts,
   type CampaignRecord,
   type CampaignRecipientRecord,
   type LeadRecord,
@@ -98,6 +98,7 @@ export function CampaignsView() {
     updateCampaignDelay,
     enrollRecipientsInCampaign,
   } = useWorkspace();
+  const masterCounts=useListCounts();
 
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedCampaignId = searchParams.get('campaign');
@@ -838,10 +839,10 @@ export function CampaignsView() {
                     <SelectValue placeholder="Choose audience" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">{viewUser ? 'Executive master list · active contacts' : 'Workspace master list · all active contacts'}</SelectItem>
+                    <SelectItem value="all">{viewUser ? 'Executive master list · active contacts' : 'Workspace master list · all active contacts'}{masterCounts && ' ('+masterCounts.active.toLocaleString()+')'}</SelectItem>
                     {lists.map((lst) => (
                       <SelectItem key={lst.id} value={lst.id}>
-                        List: {lst.name}
+                        {lst.name} · {(lst.leadCount ?? 0).toLocaleString()} {lst.leadCount===1?'contact':'contacts'}
                       </SelectItem>
                     ))}
                     {custom && <SelectItem value="manual">Add recipients manually</SelectItem>}

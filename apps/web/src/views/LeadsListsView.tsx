@@ -40,7 +40,7 @@ import {
   TableRow,
 } from '../components/ui';
 import { apiFetch, scopedPath, viewUser } from '../lib/api';
-import { contactName, mapLead, useWorkspace, type ApiLead, type LeadRecord } from '../lib/store';
+import { contactName, mapLead, useWorkspace, useListCounts, type ApiLead, type LeadRecord } from '../lib/store';
 
 const builtInColumns = ['Contact', 'Email', 'Company', 'Website', 'Phone', 'List Assignment', 'Last Template', 'Status', 'Edit'];
 
@@ -168,6 +168,7 @@ export function LeadsListsView() {
   const [loadingContacts, setLoadingContacts] = useState(true);
   const [contactsError, setContactsError] = useState('');
   const [revision, setRevision] = useState(0);
+  const masterCounts=useListCounts(revision,csvResult);
   useEffect(() => {
     void apiFetch<Array<{ id: string; name: string; email: string; role: string }>>('/leads/owners').then(setOwners, () => {});
   }, []);
@@ -329,7 +330,7 @@ export function LeadsListsView() {
       );
       setLists((prev) => [
         ...prev,
-        { id: created.id, name: created.name, description: created.description ?? '' },
+        { id: created.id, leadCount: 0, name: created.name, description: created.description ?? '' },
       ]);
       setNewListName('');
       setNewListDesc('');
@@ -371,7 +372,7 @@ export function LeadsListsView() {
         await apiFetch(`/leads/${lead.id}`, {method: 'PATCH', body: JSON.stringify({listIds: lists.filter(l => names.includes(l.name)).map(l => l.id)})});
         setLeads(prev => prev.map(l => l.id === lead.id ? {...l, lists: names} : l));
       }
-      setAssignListTarget(''); setSelectedIds(new Set());
+      setAssignListTarget(''); setSelectedIds(new Set()); setRevision(r=>r+1);
     } catch { window.alert('Could not save list assignment. Please retry.'); }
   };
 
@@ -381,7 +382,7 @@ export function LeadsListsView() {
     if (!window.confirm(`Delete ${ids.length} selected lead(s)? This cannot be undone.`)) return;
     try {
       await apiFetch('/leads/bulk', { method: 'DELETE', body: JSON.stringify({ ids }) });
-      setLeads((prev) => prev.filter((l) => !ids.includes(l.id)));
+      setLeads((prev) => prev.filter((l) => !ids.includes(l.id))); setRevision(r=>r+1);
       setSelectedIds(new Set());
     } catch {
       // Leave the leads in place if deletion fails.
@@ -472,7 +473,7 @@ export function LeadsListsView() {
             <SelectTrigger aria-label="Destination list"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="none">Unassigned</SelectItem>
-              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name}</SelectItem>)}
+              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name} ({list.leadCount ?? 0})</SelectItem>)}
             </SelectContent>
           </Select>
           {csvError && <p role="alert" className="text-sm text-destructive">{csvError}</p>}
@@ -503,8 +504,8 @@ export function LeadsListsView() {
           <Select value={exportList} onValueChange={setExportList}>
             <SelectTrigger aria-label="Export scope"><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">Master list · all workspace contacts</SelectItem>
-              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name}</SelectItem>)}
+              <SelectItem value="all">Master list · all workspace contacts{masterCounts && ' ('+masterCounts.total.toLocaleString()+')'}</SelectItem>
+              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name} ({list.leadCount ?? 0})</SelectItem>)}
             </SelectContent>
           </Select>
           <DialogFooter>
@@ -528,7 +529,7 @@ export function LeadsListsView() {
             <SelectTrigger aria-label="List to assign"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="none">Selected prospects only</SelectItem>
-              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name}</SelectItem>)}
+              {lists.map(list => <SelectItem key={list.id} value={list.id}>{list.name} ({list.leadCount ?? 0})</SelectItem>)}
             </SelectContent>
           </Select>
           <Select value={newOwner} onValueChange={setNewOwner}>
@@ -575,7 +576,7 @@ export function LeadsListsView() {
                     </SelectItem>
                     {lists.map((lst) => (
                       <SelectItem key={lst.id} value={lst.name}>
-                        {lst.name}
+                        {lst.name} ({lst.leadCount ?? 0})
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -654,7 +655,7 @@ export function LeadsListsView() {
                       <SelectItem value="__unassigned__">Set as Unassigned (Global)</SelectItem>
                       {lists.map((lst) => (
                         <SelectItem key={lst.id} value={lst.name}>
-                          Add to {lst.name}
+                          Add to {lst.name} ({lst.leadCount ?? 0})
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -851,7 +852,7 @@ export function LeadsListsView() {
                   </SelectItem>
                   {lists.map((lst) => (
                     <SelectItem key={lst.id} value={lst.name}>
-                      {lst.name}
+                      {lst.name} ({lst.leadCount ?? 0})
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -974,7 +975,7 @@ export function LeadsListsView() {
               </div>
               {lists.map((lst) => (
                 <div key={lst.id} className="flex items-center justify-between gap-2 text-sm">
-                  <span className="truncate font-medium">{lst.name}</span>
+                  <span className="truncate font-medium">{lst.name} ({lst.leadCount ?? 0})</span>
                   <Button
                     variant="ghost"
                     size="sm"

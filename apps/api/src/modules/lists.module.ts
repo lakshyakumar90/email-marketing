@@ -9,6 +9,15 @@ import { parseWithZod, WorkspaceId, WorkspaceMemberParam, type WorkspaceMember }
 export class ListsService {
   constructor(private readonly infra: InfraService) {}
 
+  async counts(workspaceId:string,ownerId?:string) {
+    const [counts]=await this.infra.db.select({
+      total:sql<number>`count(*)::int`,
+      active:sql<number>`count(*) filter (where ${leads.status}='active')::int`,
+    }).from(leads).where(and(eq(leads.workspaceId,workspaceId),
+      ownerId ? and(eq(leads.ownerId,ownerId), ne(leads.status,'qualified')) : undefined));
+    return counts;
+  }
+
   async findAll(workspaceId: string, ownerId?: string) {
     return this.infra.db
       .select({
@@ -80,6 +89,11 @@ export class ListsService {
 @Controller('lists')
 export class ListsController {
   constructor(private readonly service: ListsService) {}
+
+  @Get('counts')
+  counts(@WorkspaceMemberParam() member: WorkspaceMember) {
+    return this.service.counts(member.workspaceId,member.role==='executive'?member.id:member.selectedExecutiveId);
+  }
 
   @Get()
   findAll(@WorkspaceMemberParam() member: WorkspaceMember) {

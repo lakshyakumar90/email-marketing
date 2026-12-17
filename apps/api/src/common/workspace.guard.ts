@@ -27,7 +27,7 @@ export class WorkspaceGuard implements CanActivate {
       context.switchToHttp().getResponse().setHeader('Cache-Control', 'no-store');
       const common = (req.method === 'GET' && path === '/api/v1/auth/me') ||
         (req.method === 'POST' && path === '/api/v1/auth/logout');
-      const prospects = (['GET', 'POST'].includes(req.method) && ['/api/v1/leads', '/api/v1/lists'].includes(path)) ||
+      const prospects = (req.method==='GET' && path==='/api/v1/lists/counts') || (['GET', 'POST'].includes(req.method) && ['/api/v1/leads', '/api/v1/lists'].includes(path)) ||
         (req.method === 'PATCH' && /^\/api\/v1\/leads\/[0-9a-f-]{36}$/i.test(path)) ||
         (req.method === 'DELETE' && path === '/api/v1/leads/bulk') ||
         (['POST', 'DELETE'].includes(req.method) && /^\/api\/v1\/lists\/[0-9a-f-]{36}\/leads$/i.test(path)) ||

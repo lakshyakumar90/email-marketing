@@ -53,6 +53,7 @@
     @apply border-border;
   }
 
+  html:has(#workspace-content), body:has(#workspace-content) { overflow: hidden; overscroll-behavior: none; }
   body {
     @apply bg-background text-foreground font-sans;
     font-feature-settings: "rlig" 1, "calt" 1;
