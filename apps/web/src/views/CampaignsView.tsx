@@ -174,12 +174,24 @@ export function CampaignsView() {
   const [enableHoneypot, setEnableHoneypot] = useState(true);
   const [minDelaySeconds, setMinDelaySeconds] = useState('5');
 
-  // Detail View: Edit Delay & Add Leads to Running Campaign
+  // Detail View: Edit Campaign, Delay & Add Leads to Running/Draft Campaign
   const [customDelayInput, setCustomDelayInput] = useState('');
   const [delaySaved, setDelaySaved] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editTemplateId, setEditTemplateId] = useState('');
+  const [editSenderIds, setEditSenderIds] = useState<string[]>([]);
+  const [editTrackOpens, setEditTrackOpens] = useState(true);
+  const [editTrackClicks, setEditTrackClicks] = useState(true);
+  const [editEnableHoneypot, setEditEnableHoneypot] = useState(true);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editSaved, setEditSaved] = useState('');
+  const [editError, setEditError] = useState('');
   const [enrollOpen, setEnrollOpen] = useState(false);
   const [enrollLeadIds, setEnrollLeadIds] = useState<Set<string>>(new Set());
   const [enrollRawEmails, setEnrollRawEmails] = useState('');
+  const [enrollCustomMessages, setEnrollCustomMessages] = useState<Message[]>([]);
+  const [enrolling, setEnrolling] = useState(false);
+  const [enrollError, setEnrollError] = useState('');
 
   const [leads, setLeads] = useState<LeadRecord[]>([]);
   const [contactsReady, setContactsReady] = useState(false);
@@ -467,6 +479,68 @@ export function CampaignsView() {
     setCustomDelayInput(String(c.minDelaySeconds));
   };
 
+  useEffect(() => {
+    if (!selectedCampaign) return;
+    setEditName(selectedCampaign.name);
+    setEditTemplateId(selectedCampaign.templateId ?? '');
+    setEditSenderIds(selectedCampaign.senderIds);
+    setEditTrackOpens(selectedCampaign.trackOpens);
+    setEditTrackClicks(selectedCampaign.trackClicks);
+    setEditEnableHoneypot(selectedCampaign.enableHoneypot);
+    setEditSaved('');
+    setEditError('');
+  }, [selectedCampaign?.id]);
+
+  const handleSaveCampaignSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCampaign || editSaving) return;
+    if (!editName.trim()) {
+      setEditError('Campaign name is required.');
+      return;
+    }
+    if (editSenderIds.length === 0) {
+      setEditError('Select at least one sender account.');
+      return;
+    }
+    setEditSaving(true);
+    setEditError('');
+    setEditSaved('');
+    try {
+      await apiFetch(`/campaigns/${selectedCampaign.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editName.trim(),
+          ...(selectedCampaign.templateId && editTemplateId ? { templateId: editTemplateId } : {}),
+          senderIds: editSenderIds,
+          trackOpens: editTrackOpens,
+          trackClicks: editTrackClicks,
+          enableHoneypot: editEnableHoneypot,
+        }),
+      });
+      setCampaigns((prev) =>
+        prev.map((c) =>
+          c.id === selectedCampaign.id
+            ? {
+                ...c,
+                name: editName.trim(),
+                templateId: selectedCampaign.templateId && editTemplateId ? editTemplateId : c.templateId,
+                senderIds: editSenderIds,
+                trackOpens: editTrackOpens,
+                trackClicks: editTrackClicks,
+                enableHoneypot: editEnableHoneypot,
+              }
+            : c,
+        ),
+      );
+      setEditSaved('Campaign updated');
+      setRevision((r) => r + 1);
+    } catch {
+      setEditError('Could not save campaign settings. Check your selections and retry.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const handleApplyDelay = (seconds: number) => {
     if (!selectedCampaign) return;
     const safe = Math.max(5, Math.round(seconds));
@@ -476,81 +550,48 @@ export function CampaignsView() {
     setTimeout(() => setDelaySaved(false), 1600);
   };
 
-  const handleEnrollRecipients = (e: React.FormEvent) => {
+  const handleEnrollRecipients = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCampaign) return;
+    if (!selectedCampaign || enrolling) return;
 
-    const pool = selectedCampaign.senderIds;
-    const newRecords: CampaignRecipientRecord[] = [];
-    let idx = selectedCampaign.recipients.length;
-
-    // 1. Selected existing workspace leads
-    for (const lead of leads) {
-      if (!enrollLeadIds.has(lead.id)) continue;
-      const sndEmail =
-        senderMap.get(pool[idx % Math.max(1, pool.length)])?.fromEmail ?? 'sender@mailforge.io';
-      newRecords.push({
-        id: `rec-add-${Date.now()}-${idx}`,
-        leadEmail: lead.email,
-        leadName: [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email,
-        company: lead.company || '—',
-        senderEmail: sndEmail,
-        status: 'queued',
-        sentAt: null,
-      });
-      idx += 1;
-    }
-
-    // 2. Newly pasted raw email addresses
-    const parsedEmails = enrollRawEmails
-      .split(/[\n,;]+/)
-      .map((s) => s.trim().toLowerCase())
-      .filter((s) => s.includes('@'));
-
-    const existingLeadEmails = new Set(leads.map((l) => l.email.toLowerCase()));
-    const brandNewLeads: LeadRecord[] = [];
-
-    for (const emailAddr of parsedEmails) {
-      const sndEmail =
-        senderMap.get(pool[idx % Math.max(1, pool.length)])?.fromEmail ?? 'sender@mailforge.io';
-      newRecords.push({
-        id: `rec-raw-${Date.now()}-${idx}`,
-        leadEmail: emailAddr,
-        leadName: emailAddr.split('@')[0],
-        company: '—',
-        senderEmail: sndEmail,
-        status: 'queued',
-        sentAt: null,
-      });
-      if (!existingLeadEmails.has(emailAddr)) {
-        brandNewLeads.push({
-          id: `lead-enroll-${Date.now()}-${idx}`,
-          email: emailAddr,
-          firstName: '',
-          lastName: '',
-          company: '',
-          website: '',
-          phone: '',
-          status: 'active' as const,
-          lists: [],
-          customFields: {},
-          createdAt: new Date().toISOString().slice(0, 10),
+    setEnrolling(true);
+    setEnrollError('');
+    try {
+      if (!selectedCampaign.templateId) {
+        if (enrollCustomMessages.length === 0 || enrollCustomMessages.some((m) => !ready(m))) {
+          setEnrollError('Complete each recipient email, subject, and message body.');
+          return;
+        }
+        await apiFetch<{ enrolled: number; skipped: number }>(`/campaigns/${selectedCampaign.id}/recipients`, {
+          method: 'POST',
+          body: JSON.stringify({ messages: enrollCustomMessages }),
         });
-        existingLeadEmails.add(emailAddr);
+        setEnrollCustomMessages([]);
+      } else {
+        const parsedEmails = enrollRawEmails
+          .split(/[\n,;]+/)
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => s.includes('@'));
+        const leadIds = Array.from(enrollLeadIds);
+        if (leadIds.length === 0 && parsedEmails.length === 0) {
+          setEnrollError('Select at least one lead or paste valid email addresses.');
+          return;
+        }
+        await apiFetch<{ enrolled: number; skipped: number }>(`/campaigns/${selectedCampaign.id}/recipients`, {
+          method: 'POST',
+          body: JSON.stringify({ leadIds, emails: parsedEmails }),
+        });
+        setEnrollLeadIds(new Set());
+        setEnrollRawEmails('');
       }
-      idx += 1;
+      setEnrollOpen(false);
+      setRevision((r) => r + 1);
+      await refreshCampaigns();
+    } catch {
+      setEnrollError('Could not enroll recipients. Verify email addresses and retry.');
+    } finally {
+      setEnrolling(false);
     }
-
-    if (brandNewLeads.length > 0) {
-      setLeads((prev) => [...brandNewLeads, ...prev]);
-    }
-    if (newRecords.length > 0) {
-      enrollRecipientsInCampaign(selectedCampaign.id, newRecords);
-    }
-
-    setEnrollLeadIds(new Set());
-    setEnrollRawEmails('');
-    setEnrollOpen(false);
   };
 
   // Full Campaign Detail View
@@ -608,9 +649,12 @@ export function CampaignsView() {
             {refreshControl}
             {selectedCampaign.audienceMode==='live' && selectedCampaign.templateId && ['running','waiting_for_quota','needs_attention','paused'].includes(selectedCampaign.status) &&
               <Button variant="outline" size="sm" onClick={()=>updateCampaignStatus(selectedCampaign.id,'completed')}>Mark complete</Button>}
-            {selectedCampaign.templateId && !['completed','cancelled'].includes(selectedCampaign.status) && (
-              <Button variant="outline" size="sm" onClick={() => setEnrollOpen(true)}>
-                <UserPlus className="h-4 w-4" /> Add Leads / Emails
+            {!['completed','cancelled'].includes(selectedCampaign.status) && (
+              <Button variant="outline" size="sm" onClick={() => {
+                setEnrollError('');
+                setEnrollOpen(true);
+              }}>
+                <UserPlus className="h-4 w-4" /> {selectedCampaign.templateId ? 'Add Leads / Emails' : 'Add Custom Recipients'}
               </Button>
             )}
             {(['running', 'waiting_for_quota', 'needs_attention'].includes(selectedCampaign.status)) && (
@@ -720,7 +764,7 @@ export function CampaignsView() {
               <Users className="h-3.5 w-3.5" /> Recipients ({selectedCampaign.recipients.length})
             </TabsTrigger>
             <TabsTrigger value="config">
-              <ShieldCheck className="h-3.5 w-3.5" /> Delay, Settings &amp; Senders
+              <ShieldCheck className="h-3.5 w-3.5" /> Edit Campaign, Delay &amp; Senders
             </TabsTrigger>
             <TabsTrigger value="template">
               <Eye className="h-3.5 w-3.5" /> Email Content
@@ -933,6 +977,65 @@ export function CampaignsView() {
 
           <TabsContent value="config">
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Editable Campaign Settings Card */}
+              <Card>
+                <CardHeader>
+                  <CardTitle>Edit Campaign Settings</CardTitle>
+                  <CardDescription>
+                    Update campaign name, template, tracking, and sending accounts (even while running).
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <form onSubmit={handleSaveCampaignSettings} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="edit-camp-name">Campaign Name</Label>
+                      <Input
+                        id="edit-camp-name"
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        placeholder="Campaign name"
+                      />
+                    </div>
+                    {selectedCampaign.templateId && (
+                      <div className="space-y-1.5">
+                        <Label>Email Template</Label>
+                        <Select value={editTemplateId} onValueChange={setEditTemplateId}>
+                          <SelectTrigger>
+                            <SelectValue placeholder="Select template" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {templates.map((t) => (
+                              <SelectItem key={t.id} value={t.id}>
+                                {t.name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+                    <div className="space-y-2 rounded-lg border border-border p-3 text-sm">
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="edit-track-opens" className="cursor-pointer">Track Opens</Label>
+                        <Switch id="edit-track-opens" checked={editTrackOpens} onCheckedChange={setEditTrackOpens} />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="edit-track-clicks" className="cursor-pointer">Track Clicks</Label>
+                        <Switch id="edit-track-clicks" checked={editTrackClicks} onCheckedChange={setEditTrackClicks} />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <Label htmlFor="edit-honeypot" className="cursor-pointer">Honeypot Bot Filter</Label>
+                        <Switch id="edit-honeypot" checked={editEnableHoneypot} onCheckedChange={setEditEnableHoneypot} />
+                      </div>
+                    </div>
+                    {editError && <p role="alert" className="text-xs text-destructive">{editError}</p>}
+                    {editSaved && <p role="status" className="text-xs text-emerald-600 dark:text-emerald-400">{editSaved}</p>}
+                    <Button type="submit" disabled={editSaving}>
+                      {editSaving ? 'Saving...' : 'Save Campaign Changes'}
+                    </Button>
+                  </form>
+                </CardContent>
+              </Card>
+
               {/* Editable Send Delay Card */}
               <Card>
                 <CardHeader>
@@ -994,30 +1097,44 @@ export function CampaignsView() {
                 </CardContent>
               </Card>
 
-              <Card>
+              <Card className="md:col-span-2">
                 <CardHeader>
-                  <CardTitle>Sending Pool ({campaignSenders.length})</CardTitle>
+                  <CardTitle>Sending Pool ({editSenderIds.length})</CardTitle>
                   <CardDescription>
-                    Round-robin rotation with per-inbox Redis daily warmup caps.
+                    Select which senders rotate on this campaign. Click &ldquo;Save Campaign Changes&rdquo; above to apply.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-2.5">
-                  {campaignSenders.map((snd) =>
-                    snd ? (
-                      <div
+                <CardContent className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {senders.map((snd) => {
+                    const checked = editSenderIds.includes(snd.id);
+                    return (
+                      <label
                         key={snd.id}
-                        className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm"
+                        className="flex cursor-pointer items-center justify-between rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm hover:bg-muted/50"
                       >
-                        <div>
-                          <div className="font-medium">{snd.fromName}</div>
-                          <div className="text-xs text-muted-foreground">{snd.fromEmail}</div>
+                        <span className="flex items-center gap-2.5">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={(next) => {
+                              setEditSenderIds((prev) =>
+                                next ? [...prev, snd.id] : prev.filter((id) => id !== snd.id),
+                              );
+                            }}
+                          />
+                          <span>
+                            <span className="block font-medium">{snd.fromName}</span>
+                            <span className="block text-xs text-muted-foreground">{snd.fromEmail}</span>
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {!snd.isActive && <Badge variant="warning" className="text-[10px]">Inactive</Badge>}
+                          <Badge variant="secondary" className="uppercase text-[10px]">
+                            {snd.provider}
+                          </Badge>
                         </div>
-                        <Badge variant="secondary" className="uppercase text-[10px]">
-                          {snd.provider}
-                        </Badge>
-                      </div>
-                    ) : null,
-                  )}
+                      </label>
+                    );
+                  })}
                 </CardContent>
               </Card>
             </div>
@@ -1039,19 +1156,38 @@ export function CampaignsView() {
           </TabsContent>
         </Tabs>
 
-        {/* Add Leads / Emails to Running Campaign Dialog */}
+        {/* Add Leads / Emails / Custom Messages to Campaign Dialog */}
         <Dialog open={enrollOpen} onOpenChange={setEnrollOpen}>
-          <DialogContent className="max-w-xl">
+          <DialogContent className={selectedCampaign.templateId ? 'max-w-xl' : 'max-w-3xl max-h-[90dvh] overflow-y-auto'}>
             <DialogHeader>
-              <DialogTitle>Add Leads or Emails to Campaign</DialogTitle>
+              <DialogTitle>
+                {selectedCampaign.templateId ? 'Add Leads or Emails to Campaign' : 'Add Custom Recipients to Campaign'}
+              </DialogTitle>
               <DialogDescription>
-                Enroll existing leads or paste new email addresses directly into{' '}
+                Enroll additional contacts directly into{' '}
                 <strong>{selectedCampaign.name}</strong>. Queued emails automatically respect the{' '}
                 {formatDelayLabel(selectedCampaign.minDelaySeconds)} delay and global suppression list.
               </DialogDescription>
             </DialogHeader>
 
             <form onSubmit={handleEnrollRecipients} className="space-y-4">
+              {!selectedCampaign.templateId ? (
+                <CustomMessages
+                  value={enrollCustomMessages}
+                  change={setEnrollCustomMessages}
+                  importAction={
+                    <MessageImport
+                      existing={enrollCustomMessages}
+                      senders={senders.filter((s) => s.isActive).map((s) => ({ id: s.id, label: s.fromEmail, name: s.fromName }))}
+                      apply={(batch) => {
+                        setEnrollCustomMessages(batch.messages);
+                        setEnrollError('');
+                      }}
+                    />
+                  }
+                />
+              ) : (
+                <>
               {!contactsReady && <p role="status">{contactsError || 'Loading contacts�'}</p>}
               {availableLeadsToAdd.length > 0 && (
                 <div className="space-y-2">
@@ -1117,6 +1253,10 @@ export function CampaignsView() {
                   One email per line or comma-separated. New addresses are also saved to your global leads pool.
                 </p>
               </div>
+                </>
+              )}
+
+              {enrollError && <p role="alert" className="text-sm text-destructive">{enrollError}</p>}
 
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setEnrollOpen(false)}>
@@ -1124,9 +1264,14 @@ export function CampaignsView() {
                 </Button>
                 <Button
                   type="submit"
-                  disabled={!contactsReady || enrollLeadIds.size === 0 && !enrollRawEmails.includes('@')}
+                  disabled={
+                    enrolling ||
+                    (selectedCampaign.templateId
+                      ? !contactsReady || (enrollLeadIds.size === 0 && !enrollRawEmails.includes('@'))
+                      : enrollCustomMessages.length === 0 || enrollCustomMessages.some((m) => !ready(m)))
+                  }
                 >
-                  <UserPlus className="h-4 w-4" /> Enroll &amp; Queue
+                  <UserPlus className="h-4 w-4" /> {enrolling ? 'Enrolling...' : 'Enroll & Queue'}
                 </Button>
               </DialogFooter>
             </form>

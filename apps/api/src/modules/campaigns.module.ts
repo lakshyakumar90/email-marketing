@@ -14,6 +14,7 @@ import {
   Post,
 } from '@nestjs/common';
 import { campaignRecipients, campaigns, contactEnrollmentEvents, contactIdentities, executiveGrant, leads, lists, senderAccounts, suppressionEntries, templates, users } from '@mailforge/db';
+import { validateEmailPreSend } from '@mailforge/email-engine';
 import { CreateCampaignSchema, normalizeEmailAddress, type CreateCampaignDto } from '@mailforge/shared';
 import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -364,9 +365,17 @@ export class CampaignsService {
       trackOpens?: boolean;
       trackClicks?: boolean;
       enableHoneypot?: boolean;
+      senderIds?: string[];
+      templateId?: string;
     },
     ownerId?: string,
   ) {
+    const [existing] = await this.infra.db
+      .select()
+      .from(campaigns)
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
+    if (!existing) throw new NotFoundException('Campaign not found');
+
     const safePatch: Partial<typeof campaigns.$inferInsert> = {};
     if (patch.name?.trim()) safePatch.name = patch.name.trim();
     if (typeof patch.minDelaySeconds === 'number' && patch.minDelaySeconds >= 5) {
@@ -375,6 +384,42 @@ export class CampaignsService {
     if (typeof patch.trackOpens === 'boolean') safePatch.trackOpens = patch.trackOpens;
     if (typeof patch.trackClicks === 'boolean') safePatch.trackClicks = patch.trackClicks;
     if (typeof patch.enableHoneypot === 'boolean') safePatch.enableHoneypot = patch.enableHoneypot;
+
+    if (Array.isArray(patch.senderIds)) {
+      const uniqueSenders = [...new Set(patch.senderIds.filter((s) => typeof s === 'string' && s.trim()))];
+      if (!uniqueSenders.length) throw new BadRequestException('Select at least one sender account');
+      const matchingSenders = await this.infra.db
+        .select({ id: senderAccounts.id })
+        .from(senderAccounts)
+        .where(
+          and(
+            eq(senderAccounts.workspaceId, workspaceId),
+            inArray(senderAccounts.id, uniqueSenders),
+            ownerId ? executiveGrant(workspaceId, ownerId, 'sender', senderAccounts.id) : undefined,
+          ),
+        );
+      if (matchingSenders.length !== uniqueSenders.length) {
+        throw new BadRequestException('One or more sender accounts are invalid or unavailable');
+      }
+      safePatch.senderIds = uniqueSenders;
+    }
+
+    if (patch.templateId && existing.templateId !== null) {
+      const [tpl] = await this.infra.db
+        .select({ id: templates.id })
+        .from(templates)
+        .where(
+          and(
+            eq(templates.workspaceId, workspaceId),
+            eq(templates.id, patch.templateId),
+            ownerId ? executiveGrant(workspaceId, ownerId, 'template', templates.id) : undefined,
+          ),
+        );
+      if (!tpl) throw new BadRequestException('Selected template is invalid or unavailable');
+      safePatch.templateId = tpl.id;
+    }
+
+    if (Object.keys(safePatch).length === 0) return existing;
 
     const [updated] = await this.infra.db
       .update(campaigns)
@@ -386,14 +431,25 @@ export class CampaignsService {
   }
 
   /**
-   * Enrolls additional existing leads or new raw email addresses into an existing
-   * (including currently running) campaign and immediately queues email-send jobs
-   * spaced by the campaign's `minDelaySeconds`.
+   * Enrolls additional existing leads, new raw email addresses, or custom per-recipient messages
+   * into an existing (draft, paused, or running) bulk or custom campaign.
    */
   async addRecipients(
     workspaceId: string,
     campaignId: string,
-    payload: { leadIds?: string[]; emails?: string[] },
+    payload: {
+      leadIds?: string[];
+      emails?: string[];
+      messages?: Array<{
+        email: string;
+        subject: string;
+        body: string;
+        follow?: string;
+        days?: number;
+        opened?: boolean;
+        remaining?: Array<{ body: string; days: number; opened: boolean }>;
+      }>;
+    },
     ownerId?: string,
   ) {
     const [campaign] = await this.infra.db
@@ -401,7 +457,6 @@ export class CampaignsService {
       .from(campaigns)
       .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
     if (!campaign) throw new NotFoundException('Campaign not found');
-    if (!campaign.templateId) throw new BadRequestException('Custom campaigns have a fixed audience');
     if (campaign.status === 'completed' || campaign.status === 'cancelled') {
       throw new BadRequestException('Cannot add recipients to a finished campaign');
     }
@@ -411,15 +466,34 @@ export class CampaignsService {
       throw new BadRequestException('Campaign has no sender accounts configured');
     }
 
+    const isCustom = campaign.templateId === null;
+    const customMessages = (payload.messages ?? []).map((m) => ({
+      ...m,
+      email: normalizeEmailAddress(m.email),
+    }));
+    if (isCustom && customMessages.length === 0 && !payload.leadIds?.length && !payload.emails?.length) {
+      throw new BadRequestException('Provide at least one recipient message');
+    }
+
     const resolvedLeadIds = new Set<string>(payload.leadIds ?? []);
-    if (campaign.ownerId && payload.emails?.length && !ownerId) {
+    if (campaign.ownerId && (payload.emails?.length || customMessages.length) && !ownerId) {
       ownerId = campaign.ownerId;
     }
 
-    // Upsert raw emails into leads table if provided
-    const cleanEmails = (payload.emails ?? [])
-      .map((e) => normalizeEmailAddress(e))
-      .filter((e) => e.includes('@'));
+    // Combine raw emails and custom message emails for verification & lead upsert
+    const rawEmailList = [
+      ...(payload.emails ?? []).map((e) => normalizeEmailAddress(e)),
+      ...customMessages.map((m) => m.email),
+    ].filter((e) => e.includes('@'));
+
+    let rejected = 0;
+    const cleanEmails: string[] = [];
+    for (const email of [...new Set(rawEmailList)]) {
+      const check = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
+      if (check.safeToSend) cleanEmails.push(email);
+      else rejected += 1;
+    }
+    const cleanEmailSet = new Set(cleanEmails);
 
     if (cleanEmails.length > 0) {
       await this.infra.db
@@ -458,7 +532,27 @@ export class CampaignsService {
       for (const row of matched) resolvedLeadIds.add(row.id);
     }
 
-    if (resolvedLeadIds.size === 0) {
+    if (isCustom && customMessages.length > 0) {
+      const validMessages = customMessages.filter((m) => cleanEmailSet.has(m.email));
+      if (validMessages.length > 0) {
+        await this.infra.db.execute(sql`
+          INSERT INTO campaign_messages(campaign_id, email, subject, body, follow_body, follow_days, opened_only, remaining)
+          SELECT ${campaignId}, m.email, m.subject, m.body, m.follow, m.days, coalesce(m.opened, false), m.remaining
+          FROM jsonb_to_recordset(${JSON.stringify(validMessages)}::jsonb) AS m(
+            email text, subject text, body text, follow text, days integer, opened boolean, remaining jsonb
+          )
+          ON CONFLICT (campaign_id, email) DO UPDATE SET
+            subject = EXCLUDED.subject,
+            body = EXCLUDED.body,
+            follow_body = EXCLUDED.follow_body,
+            follow_days = EXCLUDED.follow_days,
+            opened_only = EXCLUDED.opened_only,
+            remaining = EXCLUDED.remaining
+        `);
+      }
+    }
+
+    if (resolvedLeadIds.size === 0 && rejected === 0) {
       throw new BadRequestException('Provide at least one valid leadId or email address');
     }
 
@@ -469,20 +563,21 @@ export class CampaignsService {
       .where(eq(suppressionEntries.workspaceId, workspaceId));
     const suppressedSet = new Set(suppressedRows.map((s) => s.pattern.toLowerCase()));
 
-    const candidateLeads = await this.infra.db
-      .select({ id: leads.id,
-          email: leads.email, status: leads.status })
-      .from(leads)
-      .where(
-        and(
-          eq(leads.workspaceId, workspaceId),
-          inArray(leads.id, Array.from(resolvedLeadIds)),
-          campaign.ownerId ? eq(leads.ownerId, campaign.ownerId) : undefined,
-        ),
-      );
+    const candidateLeads = resolvedLeadIds.size
+      ? await this.infra.db
+          .select({ id: leads.id, email: leads.email, status: leads.status })
+          .from(leads)
+          .where(
+            and(
+              eq(leads.workspaceId, workspaceId),
+              inArray(leads.id, Array.from(resolvedLeadIds)),
+              campaign.ownerId ? eq(leads.ownerId, campaign.ownerId) : undefined,
+            ),
+          )
+      : [];
 
     let enrolled = 0;
-    let skipped = 0;
+    let skipped = rejected;
     const delayMsPerEmail = Math.max(5, campaign.minDelaySeconds) * 1000;
 
     for (const lead of candidateLeads) {
@@ -519,6 +614,46 @@ export class CampaignsService {
       nextReconcileAt: null,
     }).where(eq(campaigns.id, campaignId));
     return { campaignId, enrolled, skipped };
+  }
+
+  async updateMessages(
+    workspaceId: string,
+    campaignId: string,
+    messages: Array<{
+      email: string;
+      subject: string;
+      body: string;
+      follow?: string;
+      days?: number;
+      opened?: boolean;
+      remaining?: Array<{ body: string; days: number; opened: boolean }>;
+    }>,
+    ownerId?: string,
+  ) {
+    const [campaign] = await this.infra.db
+      .select()
+      .from(campaigns)
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
+    if (!campaign) throw new NotFoundException('Campaign not found');
+    if (campaign.templateId !== null) throw new BadRequestException('Only custom campaigns support per-recipient messages');
+    if (!messages.length) return { updated: 0 };
+
+    const normalized = messages.map((m) => ({ ...m, email: normalizeEmailAddress(m.email) }));
+    await this.infra.db.execute(sql`
+      INSERT INTO campaign_messages(campaign_id, email, subject, body, follow_body, follow_days, opened_only, remaining)
+      SELECT ${campaignId}, m.email, m.subject, m.body, m.follow, m.days, coalesce(m.opened, false), m.remaining
+      FROM jsonb_to_recordset(${JSON.stringify(normalized)}::jsonb) AS m(
+        email text, subject text, body text, follow text, days integer, opened boolean, remaining jsonb
+      )
+      ON CONFLICT (campaign_id, email) DO UPDATE SET
+        subject = EXCLUDED.subject,
+        body = EXCLUDED.body,
+        follow_body = EXCLUDED.follow_body,
+        follow_days = EXCLUDED.follow_days,
+        opened_only = EXCLUDED.opened_only,
+        remaining = EXCLUDED.remaining
+    `);
+    return { updated: normalized.length };
   }
 
   async launch(workspaceId: string, campaignId: string, ownerId?: string) {
@@ -735,6 +870,8 @@ export class CampaignsController {
       trackOpens?: boolean;
       trackClicks?: boolean;
       enableHoneypot?: boolean;
+      senderIds?: string[];
+      templateId?: string;
     },
   ) {
     return this.service.updateSettings(member.workspaceId, id, body, executiveOwner(member));
@@ -744,9 +881,42 @@ export class CampaignsController {
   addRecipients(
     @WorkspaceMemberParam() member: WorkspaceMember,
     @Param('id') id: string,
-    @Body() body: { leadIds?: string[]; emails?: string[] },
+    @Body()
+    body: {
+      leadIds?: string[];
+      emails?: string[];
+      messages?: Array<{
+        email: string;
+        subject: string;
+        body: string;
+        follow?: string;
+        days?: number;
+        opened?: boolean;
+        remaining?: Array<{ body: string; days: number; opened: boolean }>;
+      }>;
+    },
   ) {
     return this.service.addRecipients(member.workspaceId, id, body, executiveOwner(member));
+  }
+
+  @Patch(':id/messages')
+  updateMessages(
+    @WorkspaceMemberParam() member: WorkspaceMember,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      messages: Array<{
+        email: string;
+        subject: string;
+        body: string;
+        follow?: string;
+        days?: number;
+        opened?: boolean;
+        remaining?: Array<{ body: string; days: number; opened: boolean }>;
+      }>;
+    },
+  ) {
+    return this.service.updateMessages(member.workspaceId, id, body.messages ?? [], executiveOwner(member));
   }
 
   @Post(':id/launch')
