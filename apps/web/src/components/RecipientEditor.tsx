@@ -14,7 +14,7 @@ export function ready(m:Message) {
     !!m.body.trim() && m.body.length<=8192 && steps(m).every(s=>s.body.trim() && s.body.length<=8192 && Number.isInteger(s.days) && s.days>=1 && s.days<=30);
 }
 
-export function RecipientEditor({rows,change}:{rows:Message[];change?:(rows:Message[])=>void}) {
+export function RecipientEditor({rows,change,compact}:{rows:Message[];compact?:boolean;change?:(rows:Message[])=>void}) {
   const [query,search]=useState('');
   const [index,pick]=useState(0);
   const [missing,filter]=useState(false);
@@ -34,8 +34,8 @@ export function RecipientEditor({rows,change}:{rows:Message[];change?:(rows:Mess
     patch({follow:first?.body, days:first?.days, opened:first?.opened, remaining});
   }
   const readOnly=!change || preview;
-  return <section className="grid min-w-0 overflow-hidden rounded-xl border bg-card text-sm md:grid-cols-[minmax(210px,32%)_1fr]">
-    <aside className="min-w-0 border-b bg-muted/25 md:border-b-0 md:border-r">
+  return <section className={compact?"text-sm":"grid min-w-0 overflow-hidden rounded-xl border bg-card text-sm md:grid-cols-[minmax(210px,32%)_1fr]"}>
+    {!compact && <aside className="min-w-0 border-b bg-muted/25 md:border-b-0 md:border-r">
       <div className="space-y-2 border-b p-3">
         <div className="flex items-center justify-between gap-2">
           <strong>{rows.length} recipients</strong>
@@ -54,17 +54,17 @@ export function RecipientEditor({rows,change}:{rows:Message[];change?:(rows:Mess
           {ready(m)?<Check size={16} className="text-emerald-600" aria-label="Ready"/>:<span className="text-xs text-amber-700">Draft</span>}
         </button>)}
       </div>
-    </aside>
+    </aside>}
     <div className="min-w-0 space-y-4 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        {compact ? <strong>Message</strong> : <div className="flex items-center gap-2">
           <Button type="button" variant="outline" size="icon-sm" aria-label="Previous recipient" disabled={!index} onClick={()=>pick(index-1)}><ChevronLeft size={16}/></Button>
           {activeIndex+1} of {rows.length}
           <Button type="button" variant="outline" size="icon-sm" aria-label="Next recipient" disabled={activeIndex>=rows.length-1} onClick={()=>pick(activeIndex+1)}><ChevronRight size={16}/></Button>
-        </div>
+        </div>}
         {change && <Button type="button" size="sm" variant="outline" onClick={()=>show(!preview)}>{preview?'Edit message':'Preview'}</Button>}
       </div>
-      <p className="break-all"><span className="mr-3 text-muted-foreground">To</span>{row.email}</p>
+      {!compact && <p className="break-all"><span className="mr-3 text-muted-foreground">To</span>{row.email}</p>}
       {readOnly ? <article className="break-words border-y py-4"><h3 className="text-base font-semibold">{row.subject}</h3><p className="mt-4 whitespace-pre-wrap">{row.body}</p><div className="mt-8 border-t pt-4 text-center text-xs text-muted-foreground"><p>Don’t want to receive these emails anymore?</p><span className="mt-2 inline-flex rounded-md border px-3 py-1.5 font-medium">Unsubscribe</span><p className="mt-2">A tracked one-click link is added automatically when sent.</p></div></article> :
         <>
           <label className="block space-y-1">Subject<Input placeholder="Subject for this recipient" maxLength={300} value={row.subject} onChange={e=>patch({subject:e.target.value})}/></label>
@@ -83,7 +83,7 @@ export function RecipientEditor({rows,change}:{rows:Message[];change?:(rows:Mess
       })}
       {!readOnly && <div className="flex flex-wrap gap-3">
         {followups.length<5 && <Button variant="outline" size="sm" type="button" onClick={()=>saveSteps([...followups,{days:3,opened:false,body:''}])}>Add follow-up</Button>}
-        <button type="button" className="text-muted-foreground underline" onClick={()=>{pick(Math.max(0,activeIndex-1));change?.(rows.filter(m=>m!==row));}}>Remove recipient</button>
+        {!compact && <button type="button" className="text-muted-foreground underline" onClick={()=>{pick(Math.max(0,activeIndex-1));change?.(rows.filter(m=>m!==row));}}>Remove recipient</button>}
       </div>}
     </div>
   </section>;

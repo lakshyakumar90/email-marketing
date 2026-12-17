@@ -15,14 +15,15 @@ interface Reply { id: string; subject: string; fromEmail: string; bodyText: stri
 export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
   const [followTab,setFollowTab]=useState(false);
   const [messages,setMessages] = useState<Message[] | null>(null);
-  const [contacts,setContacts]=useState<string[]>([]);
-  const [manualAudience,setManualAudience]=useState(false);
+  const [contacts,setContacts]=useState<string[] | null>(null);
+  const [manualAudience,setManualAudience]=useState(true);
   const [detail,setDetail]=useState('');
   const custom=messages!==null;
   useEffect(()=>{
-    if(!custom)return;
+    if(!custom || manualAudience)return;
     const ctrl=new AbortController();
     loadWorkspaceContacts(ctrl.signal).then(items=>{
+      if(ctrl.signal.aborted)return;
       const active=items.filter(l=>l.status==='active').map(l=>l.email.toLowerCase());
       setContacts(active);
       if(!manualAudience)setMessages(previous=>{
@@ -83,10 +84,10 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
     const fields = new FormData(form);
     if (await change('/campaigns', 'POST', {
       name: fields.get('name'), ...(messages ? { messages } : { templateId: fields.get('templateId') }),
-      audienceMode: !messages ? 'live' : manualAudience ? 'manual' : 'snapshot',
+      audienceMode: !messages ? 'live' : manualAudience || messages.some(m=>!contacts?.includes(m.email)) ? 'manual' : 'snapshot',
       minDelaySeconds: Number(fields.get('delay')),
       senderIds: fields.getAll('senderId'), targetAllLeads: true,
-    })) { form.reset(); setMessages(custom?[]:null); }
+    })) { form.reset(); setManualAudience(true); setMessages(custom?[]:null); }
   }
 
   return (
@@ -106,7 +107,7 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
           <nav className="flex gap-2" aria-label="Campaign type">
             {['Bulk campaigns','Custom campaigns'].map((label,i)=><Button key={label} variant={custom===!!i?'default':'outline'} onClick={()=>{
               if(custom===!!i || (messages?.length && !confirm('Discard unsaved messages?')))return;
-              setFollowTab(false);setDetail('');setManualAudience(false);setMessages(i?[]:null);
+              setFollowTab(false);setDetail('');setManualAudience(true);setMessages(i?[]:null);
             }}>{label}</Button>)}
           </nav>
           <OpenedList />
@@ -116,11 +117,14 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
             {messages && <>
               <Label htmlFor="outreach-recipient-source">Recipient source</Label>
               <select id="outreach-recipient-source" aria-label="Recipient source" className="rounded-md border bg-background p-2"
-                value={manualAudience?'manual':'audience'} onChange={event=>setManualAudience(event.target.value==='manual')}>
+                value={manualAudience?'manual':'audience'} onChange={event=>{
+                  if(messages.some(m=>m.subject || m.body || m.follow) && !confirm('Switching audiences clears the current messages. Continue?'))return;
+                  setMessages([]); setContacts(null); setManualAudience(event.target.value==='manual');
+                }}>
                 <option value="audience">My active contacts</option>
                 <option value="manual">Add recipients manually</option>
               </select>
-              <CustomMessages onExtend={() => setManualAudience(true)} value={messages} change={setMessages} contacts={manualAudience?undefined:contacts}/>
+              {manualAudience || contacts ? <CustomMessages value={messages} change={setMessages} contacts={manualAudience?undefined:contacts ?? undefined}/> : <p role="status">Loading contacts…</p>}
             </>}
             {messages === null && <><Label htmlFor="campaign-template">Template</Label>
             <select id="campaign-template" name="templateId" className="rounded-md border bg-background p-2" required>
@@ -133,7 +137,7 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
             {!custom && <p className="text-sm">New eligible assignments join automatically until you mark the campaign complete. Daily limits still apply.</p>}
             <Label htmlFor="campaign-delay">Minimum seconds between campaign emails</Label>
             <Input type="number" id="campaign-delay" name="delay" min={5} max={3600} required defaultValue={5} />
-            <p className="text-sm text-muted-foreground">Only active contacts on your own master list can receive this campaign.</p>
+            {!custom && <p className="text-sm text-muted-foreground">Only active contacts on your own master list can receive this campaign.</p>}
             <Button type="submit" disabled={busy || !resources.senders.length || (messages ? !messages.length || !messages.every(ready) : !resources.templates.length)}>Create campaign</Button>
           </form>
           {custom && <SequenceTabs active={followTab} onChange={setFollowTab}/>}

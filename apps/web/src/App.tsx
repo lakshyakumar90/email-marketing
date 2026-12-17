@@ -1,6 +1,6 @@
 import { Brand } from './components/Brand';
 import React from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   Ban,
   FileCode2,
@@ -38,13 +38,17 @@ type NavKey =
   | 'suppression'
   | 'accounts';
 
+const groups: Partial<Record<NavKey,string>> = {
+  dashboard: 'Overview', lead: 'Audience', senders: 'Outreach', accounts: 'Administration',
+};
+
 const NAV_ITEMS: Array<{
   key: NavKey;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { key: 'dashboard', label: 'Analytics', icon: LayoutDashboard },
-  { key: 'lead', label: 'Lead', icon: Users },
+  { key: 'lead', label: 'Qualified leads', icon: Users },
   { key: 'leads', label: 'Contacts & Lists', icon: Users },
   { key: 'senders', label: 'Senders & Warmup', icon: Flame },
   { key: 'templates', label: 'Template Studio', icon: FileCode2 },
@@ -59,6 +63,11 @@ export function App() {
   const navigate = useNavigate();
   const segment = location.pathname.split('/')[1] || 'dashboard';
   const active: NavKey = NAV_ITEMS.some(item => item.key === segment) ? segment as NavKey : 'dashboard';
+  const pageName = NAV_ITEMS.find(item=>item.key===active)?.label ?? 'Workspace';
+  React.useEffect(()=>{
+    document.title = pageName + ' | ChimpMail';
+    document.getElementById('workspace-content')?.focus();
+  },[location.pathname,pageName]);
   const setActive = (key: NavKey) => navigate({pathname: key === 'dashboard' ? '/' : '/' + key, search: location.search});
   const [members, setMembers] = React.useState<Array<{ id: string; name: string; email: string; role: string; disabledAt?: string }>>([]);
   const [filterError, setFilterError] = React.useState(false);
@@ -116,15 +125,16 @@ export function App() {
 
         <Separator />
 
-        <nav className="flex-1 space-y-1 overflow-y-auto p-3">
+        <nav aria-label="Workspace" className="flex-1 space-y-1 overflow-y-auto p-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = active === item.key;
             return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setActive(item.key)}
+              <React.Fragment key={item.key}>
+              {groups[item.key] && <h2 className="px-3 pb-1 pt-4 text-xs font-medium text-muted-foreground">{groups[item.key]}</h2>}
+              <Link
+                aria-current={isActive?'page':undefined}
+                to={{pathname:item.key==='dashboard'?'/':'/'+item.key,search:location.search}}
                 className={cn(
                   'flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors',
                   isActive
@@ -152,7 +162,8 @@ export function App() {
                     {runningCampaigns}
                   </Badge>
                 )}
-              </button>
+              </Link>
+              </React.Fragment>
             );
           })}
         </nav>
@@ -168,7 +179,7 @@ export function App() {
       </aside>
 
       {/* Main Content */}
-      <main
+      <main id="workspace-content" tabIndex={-1} aria-label={pageName}
         className={cn(
           'flex min-h-0 min-w-0 flex-1 flex-col bg-background',
           isFullViewportView ? 'overflow-hidden' : 'overflow-y-auto',

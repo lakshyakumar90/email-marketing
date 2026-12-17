@@ -119,7 +119,7 @@ export function CampaignsView() {
   const [followTab,setFollowTab]=useState(false);
   const [messages,setMessages] = useState<Message[] | null>(custom ? [] : null);
   const [templateId, setTemplateId] = useState<string>(templates[0]?.id ?? '');
-  const [audienceMode, setAudienceMode] = useState<string>('all');
+  const [audienceMode, setAudienceMode] = useState<string>(custom ? 'manual' : 'all');
   const liveEnrollment = !custom;
   const [selectedSenderIds, setSelectedSenderIds] = useState<string[]>(
     senders.filter((s) => s.isActive).map((s) => s.id),
@@ -171,7 +171,7 @@ export function CampaignsView() {
   const senderMap = useMemo(() => new Map(senders.map((s) => [s.id, s])), [senders]);
   const activeEmails=useMemo(()=>leads.filter(l=>l.status==='active').map(l=>l.email.toLowerCase()),[leads]);
   const allowed=useMemo(()=>new Set(activeEmails),[activeEmails]);
-  const invalid=messages?.filter(m=>!ready(m) || (!manualAudience && !allowed.has(m.email)) || (!trackOpens && (m.opened || m.remaining?.some(s=>s.opened))))??[];
+  const invalid=messages?.filter(m=>!ready(m) || (!trackOpens && (m.opened || m.remaining?.some(s=>s.opened))))??[];
 
   useEffect(() => {
     if (senderSelectionInitialized || !senders.length) return;
@@ -217,8 +217,9 @@ export function CampaignsView() {
 
   const handleAudienceChange = (next: string) => {
     const hasDraftContent = messages?.some(message => message.subject.trim() || message.body.trim() || message.follow?.trim() || message.remaining?.some(step => step.body.trim()));
-    if (next !== audienceMode && next !== 'manual' && hasDraftContent &&
-      !window.confirm('Changing the target audience replaces the recipient set. Continue and keep only contacts from the new audience?')) return;
+    if (next !== audienceMode && hasDraftContent &&
+      !window.confirm('Switching audiences clears the current messages. Continue?')) return;
+    if (custom && next !== audienceMode) { setMessages([]); setContactsReady(false); }
     setAudienceMode(next);
   };
 
@@ -229,7 +230,8 @@ export function CampaignsView() {
     if(saving || invalid.length || (messages?.length ?? 0)>10000)return;
     setSaving(true);
     setSaveError('');
-    const targetAllLeads = audienceMode === 'all' || manualAudience;
+    const fixed = messages && (manualAudience || messages.some(m=>!allowed.has(m.email)));
+    const targetAllLeads = audienceMode === 'all' || !!fixed;
     const listIds = targetAllLeads ? [] : [audienceMode];
     const delay = Math.max(5, Number(minDelaySeconds) || 5);
 
@@ -240,7 +242,7 @@ export function CampaignsView() {
           name: name.trim(),
           ...(messages ? { messages } : { templateId }),
           targetAllLeads,
-          audienceMode: messages && manualAudience ? 'manual' : !messages && liveEnrollment ? 'live' : 'snapshot',
+          audienceMode: fixed ? 'manual' : !messages && liveEnrollment ? 'live' : 'snapshot',
           listIds,
           senderIds: selectedSenderIds,
           trackOpens,
@@ -830,9 +832,9 @@ export function CampaignsView() {
               </div>
 
               <div className="space-y-2">
-                <Label>Target Audience *</Label>
+                <Label htmlFor="campaign-audience">Target audience *</Label>
                 <Select value={audienceMode} onValueChange={handleAudienceChange}>
-                  <SelectTrigger>
+                  <SelectTrigger id="campaign-audience">
                     <SelectValue placeholder="Choose audience" />
                   </SelectTrigger>
                   <SelectContent>
@@ -849,7 +851,7 @@ export function CampaignsView() {
             </div>
 
             {messages ? <>
-              <CustomMessages onExtend={() => setAudienceMode('manual')} value={messages} change={setMessages} contacts={manualAudience ? undefined : activeEmails}/>
+              {contactsReady && <CustomMessages value={messages} change={setMessages} contacts={manualAudience ? undefined : activeEmails}/>}
               {messages.length>10000 && <p role="alert" className="text-sm text-destructive">Custom campaigns support up to 10,000 recipients.</p>}
               {!!invalid.length && <p role="alert" className="text-sm text-destructive">{invalid.length} messages need attention. Check each subject, body, audience membership and tracking requirement. First address: {invalid[0].email}</p>}
             </> : <div className="rounded-lg border-l-4 border-emerald-600 bg-emerald-500/10 p-4 text-sm">
