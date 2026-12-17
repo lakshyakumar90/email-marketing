@@ -65,7 +65,7 @@ export function RecipientEditor({rows,change,compact}:{rows:Message[];compact?:b
         {change && <Button type="button" size="sm" variant="outline" onClick={()=>show(!preview)}>{preview?'Edit message':'Preview'}</Button>}
       </div>
       {!compact && <p className="break-all"><span className="mr-3 text-muted-foreground">To</span>{row.email}</p>}
-      {readOnly ? <article className="break-words border-y py-4"><h3 className="text-base font-semibold">{row.subject}</h3><p className="mt-4 whitespace-pre-wrap">{row.body}</p><div className="mt-8 border-t pt-4 text-center text-xs text-muted-foreground"><p>Don’t want to receive these emails anymore?</p><span className="mt-2 inline-flex rounded-md border px-3 py-1.5 font-medium">Unsubscribe</span><p className="mt-2">A tracked one-click link is added automatically when sent.</p></div></article> :
+      {readOnly ? <article className="break-words border-y py-4"><h3 className="text-base font-semibold">{row.subject}</h3><p className="mt-4 whitespace-pre-wrap">{row.body}</p><div className="mt-6 text-center text-[11px] text-muted-foreground"><span className="underline">Unsubscribe</span></div></article> :
         <>
           <label className="block space-y-1">Subject<Input placeholder="Subject for this recipient" maxLength={300} value={row.subject} onChange={e=>patch({subject:e.target.value})}/></label>
           <label className="block space-y-1">Message<textarea className="block w-full rounded-lg border bg-background p-3 leading-relaxed" rows={8} maxLength={8192} value={row.body} placeholder="Write the complete email here" onChange={e=>patch({body:e.target.value})}/></label>

@@ -29,7 +29,7 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse): Promise<
   }
 
   if (kind === 'u') {
-    await handleUnsubscribe(payload, res);
+    await handleUnsubscribe(payload, req, res);
     return;
   }
 

@@ -15,7 +15,7 @@ import {
 } from '@nestjs/common';
 import { campaignRecipients, campaigns, contactEnrollmentEvents, contactIdentities, executiveGrant, leads, lists, senderAccounts, suppressionEntries, templates, users } from '@mailforge/db';
 import { CreateCampaignSchema, normalizeEmailAddress, type CreateCampaignDto } from '@mailforge/shared';
-import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { InfraService } from '../common/infra.module';
 import { parseWithZod, WorkspaceMemberParam, type WorkspaceMember } from '../common/request.utils';
@@ -69,13 +69,22 @@ export class CampaignsService {
       .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
     if (!campaign) throw new NotFoundException('Campaign not found');
 
+    const effectiveStatusExpr = sql<string>`CASE
+      WHEN ${campaignRecipients.status} = 'unsubscribed' OR ${leads.status} = 'unsubscribed'
+        OR EXISTS (SELECT 1 FROM tracking_events te WHERE te.recipient_id = ${campaignRecipients.id} AND te.event_type = 'unsubscribe')
+        THEN 'unsubscribed'
+      WHEN ${campaignRecipients.status} = 'bounced' OR ${leads.status} = 'bounced'
+        THEN 'bounced'
+      ELSE ${campaignRecipients.status}
+    END`;
+
     const [[template], recipients] = await Promise.all([
       campaign.templateId === null ? [] : this.infra.db.select().from(templates).where(and(eq(templates.id, campaign.templateId), eq(templates.workspaceId, workspaceId), ownerId ? executiveGrant(workspaceId, ownerId, 'template', templates.id) : undefined)),
       this.infra.db
         .select({
           id: campaignRecipients.id,
           leadId: campaignRecipients.leadId,
-          status: campaignRecipients.status,
+          status: effectiveStatusExpr,
           errorMessage: campaignRecipients.errorMessage,
           scheduledSendAt: campaignRecipients.scheduledSendAt,
           nextAttemptAt: campaignRecipients.nextAttemptAt,
@@ -93,7 +102,8 @@ export class CampaignsService {
         .leftJoin(senderAccounts, and(eq(campaignRecipients.senderId, senderAccounts.id), eq(senderAccounts.workspaceId, workspaceId)))
         .where(and(eq(campaignRecipients.campaignId, campaignId),
           ownerId ? and(eq(leads.ownerId, ownerId), ne(leads.status, 'qualified')) : undefined))
-        .limit(100),
+        .orderBy(asc(campaignRecipients.id))
+        .limit(50),
     ]);
 
     const metrics = await this.infra.pool.query(`SELECT
@@ -137,6 +147,97 @@ export class CampaignsService {
       unsubscribeCount: metrics.rows[0].unsubscribes,
       template: template ?? null,
       recipients: recipients.map(recipient=>({...recipient,openCount:0,clickCount:0,filteredCount:0,...byRecipient.get(recipient.id)})),
+    };
+  }
+
+  async listRecipients(
+    workspaceId: string,
+    campaignId: string,
+    query: { cursor?: string; limit?: number; status?: string; search?: string },
+    ownerId?: string,
+  ) {
+    const [campaign] = await this.infra.db
+      .select({ id: campaigns.id })
+      .from(campaigns)
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
+    if (!campaign) throw new NotFoundException('Campaign not found');
+
+    const limit = Math.max(1, Math.min(100, query.limit ?? 50));
+    const effectiveStatusExpr = sql<string>`CASE
+      WHEN ${campaignRecipients.status} = 'unsubscribed' OR ${leads.status} = 'unsubscribed'
+        OR EXISTS (SELECT 1 FROM tracking_events te WHERE te.recipient_id = ${campaignRecipients.id} AND te.event_type = 'unsubscribe')
+        THEN 'unsubscribed'
+      WHEN ${campaignRecipients.status} = 'bounced' OR ${leads.status} = 'bounced'
+        THEN 'bounced'
+      ELSE ${campaignRecipients.status}
+    END`;
+
+    const conditions = [
+      eq(campaignRecipients.campaignId, campaignId),
+      ownerId ? and(eq(leads.ownerId, ownerId), ne(leads.status, 'qualified')) : undefined,
+      query.cursor ? gt(campaignRecipients.id, query.cursor) : undefined,
+    ];
+
+    if (query.status && query.status !== 'all') {
+      conditions.push(sql`(${effectiveStatusExpr}) = ${query.status}`);
+    }
+
+    if (query.search?.trim()) {
+      const pattern = `%${query.search.trim().replace(/[\\%_]/g, '\\$&')}%`;
+      conditions.push(sql`concat_ws(' ', ${leads.email}, ${leads.firstName}, ${leads.company}, ${senderAccounts.fromEmail}) ILIKE ${pattern}`);
+    }
+
+    const rows = await this.infra.db
+      .select({
+        id: campaignRecipients.id,
+        leadId: campaignRecipients.leadId,
+        status: effectiveStatusExpr,
+        errorMessage: campaignRecipients.errorMessage,
+        scheduledSendAt: campaignRecipients.scheduledSendAt,
+        nextAttemptAt: campaignRecipients.nextAttemptAt,
+        waitReason: campaignRecipients.waitReason,
+        sentAt: campaignRecipients.sentAt,
+        deliveredAt: campaignRecipients.deliveredAt,
+        honeypotTriggered: campaignRecipients.honeypotTriggered,
+        senderEmail: senderAccounts.fromEmail,
+        email: leads.email,
+        firstName: leads.firstName,
+        company: leads.company,
+      })
+      .from(campaignRecipients)
+      .leftJoin(leads, and(eq(campaignRecipients.leadId, leads.id), eq(leads.workspaceId, workspaceId)))
+      .leftJoin(senderAccounts, and(eq(campaignRecipients.senderId, senderAccounts.id), eq(senderAccounts.workspaceId, workspaceId)))
+      .where(and(...conditions))
+      .orderBy(asc(campaignRecipients.id))
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const items = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? items[items.length - 1].id : null;
+
+    const counts = items.length
+      ? await this.infra.pool.query(
+          `SELECT recipient_id,
+            count(*) FILTER (WHERE event_type='open' AND classification='human')::int AS "openCount",
+            count(*) FILTER (WHERE event_type='click' AND classification='human')::int AS "clickCount",
+            count(*) FILTER (WHERE classification<>'human')::int AS "filteredCount"
+          FROM tracking_events WHERE workspace_id=$1 AND campaign_id=$2 AND recipient_id=ANY($3::uuid[])
+          GROUP BY recipient_id`,
+          [workspaceId, campaignId, items.map((r) => r.id)],
+        )
+      : { rows: [] };
+    const byRecipient = new Map(counts.rows.map((r) => [r.recipient_id, r]));
+
+    return {
+      items: items.map((recipient) => ({
+        ...recipient,
+        openCount: 0,
+        clickCount: 0,
+        filteredCount: 0,
+        ...byRecipient.get(recipient.id),
+      })),
+      nextCursor,
+      hasMore,
     };
   }
 
@@ -569,6 +670,30 @@ export class CampaignsController {
       kind: z.enum(['sender', 'template']),
       enabled: z.boolean(),
     }).strict(), body));
+  }
+
+  @Get(':id/recipients')
+  recipients(
+    @WorkspaceMemberParam() member: WorkspaceMember,
+    @Param('id') id: string,
+    @Query('cursor') cursor?: string,
+    @Query('limit') limit?: string,
+    @Query('status') status?: string,
+    @Query('search') search?: string,
+  ) {
+    const parsedCursor = parseWithZod(z.string().uuid().optional(), cursor);
+    const parsedLimit = limit ? Number(limit) : 50;
+    return this.service.listRecipients(
+      member.workspaceId,
+      id,
+      {
+        cursor: parsedCursor,
+        limit: Number.isFinite(parsedLimit) ? parsedLimit : 50,
+        status,
+        search,
+      },
+      executiveOwner(member),
+    );
   }
 
   @Get(':id')

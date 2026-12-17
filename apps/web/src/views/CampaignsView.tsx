@@ -5,9 +5,14 @@ import { CustomMessages, ready, SavedMessages, type Message } from '../component
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  ArrowUpDown,
   Ban,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Eye,
   Pause,
@@ -232,9 +237,133 @@ export function CampaignsView() {
     [campaigns, selectedCampaignId],
   );
 
+  // Campaign list sorting
+  const [campaignSortBy, setCampaignSortBy] = useState<'name' | 'status' | 'delay' | 'sent' | 'openRate' | 'clickRate' | 'replyRate' | 'unsub' | null>(null);
+  const [campaignSortDir, setCampaignSortDir] = useState<'asc' | 'desc'>('desc');
+  const toggleCampaignSort = (col: NonNullable<typeof campaignSortBy>) => {
+    if (campaignSortBy === col) {
+      setCampaignSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setCampaignSortBy(col);
+      setCampaignSortDir(col === 'name' || col === 'status' ? 'asc' : 'desc');
+    }
+  };
+
+  // Detail View: Server-cursor-paginated recipients + filters + column sorting
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [recipientStatusFilter, setRecipientStatusFilter] = useState('all');
+  const [recipientPageSize, setRecipientPageSize] = useState(50);
+  const [recipientCursorStack, setRecipientCursorStack] = useState<Array<string | null>>([null]);
+  const [recipientNextCursor, setRecipientNextCursor] = useState<string | null>(null);
+  const [recipientHasMore, setRecipientHasMore] = useState(false);
+  const [recipientRows, setRecipientRows] = useState<CampaignRecipientRecord[]>([]);
+  const [recipientsLoading, setRecipientsLoading] = useState(false);
+  const [recipientsError, setRecipientsError] = useState('');
+  const [recipientSortBy, setRecipientSortBy] = useState<'recipient' | 'company' | 'sender' | 'status' | 'opens' | 'clicks' | 'filtered' | 'sentAt' | null>(null);
+  const [recipientSortDir, setRecipientSortDir] = useState<'asc' | 'desc'>('asc');
+
+  const toggleRecipientSort = (col: NonNullable<typeof recipientSortBy>) => {
+    if (recipientSortBy === col) {
+      setRecipientSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setRecipientSortBy(col);
+      setRecipientSortDir(col === 'opens' || col === 'clicks' || col === 'filtered' || col === 'sentAt' ? 'desc' : 'asc');
+    }
+  };
+
+  const currentRecipientCursor = recipientCursorStack[recipientCursorStack.length - 1] ?? null;
+
+  useEffect(() => {
+    setRecipientCursorStack([null]);
+    setRecipientSearch('');
+    setRecipientStatusFilter('all');
+    setRecipientSortBy(null);
+  }, [selectedCampaignId]);
+
+  useEffect(() => {
+    if (!selectedCampaignId) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setRecipientsLoading(true);
+      setRecipientsError('');
+      const params = new URLSearchParams({ limit: String(recipientPageSize) });
+      if (currentRecipientCursor) params.set('cursor', currentRecipientCursor);
+      if (recipientStatusFilter !== 'all') params.set('status', recipientStatusFilter);
+      if (recipientSearch.trim()) params.set('search', recipientSearch.trim());
+
+      void apiFetch<{ items: Array<Record<string, unknown>>; nextCursor: string | null; hasMore: boolean }>(
+        `/campaigns/${selectedCampaignId}/recipients?${params.toString()}`,
+        { signal: controller.signal },
+      )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setRecipientRows(
+            res.items.map((item) => ({
+              waitReason: String(item.waitReason ?? ''),
+              nextAttemptAt: String(item.nextAttemptAt ?? ''),
+              scheduledSendAt: String(item.scheduledSendAt ?? ''),
+              openCount: Number(item.openCount ?? 0),
+              clickCount: Number(item.clickCount ?? 0),
+              filteredCount: Number(item.filteredCount ?? 0),
+              id: String(item.id),
+              leadEmail: String(item.email ?? ''),
+              leadName: String(item.firstName ?? ''),
+              company: String(item.company ?? ''),
+              senderEmail: String(item.senderEmail ?? ''),
+              status: String(item.status) as CampaignRecipientRecord['status'],
+              errorMessage: item.errorMessage ? String(item.errorMessage) : undefined,
+              sentAt: item.sentAt ? String(item.sentAt) : null,
+            })),
+          );
+          setRecipientNextCursor(res.nextCursor);
+          setRecipientHasMore(res.hasMore);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRecipientsError('Could not load recipients.');
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setRecipientsLoading(false);
+        });
+    }, recipientSearch.trim() ? 200 : 0);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [selectedCampaignId, currentRecipientCursor, recipientPageSize, recipientStatusFilter, recipientSearch, revision]);
+
+  const sortedRecipients = useMemo(() => {
+    const base = recipientRows;
+    if (!recipientSortBy) return base;
+    const dir = recipientSortDir === 'asc' ? 1 : -1;
+    return [...base].sort((a, b) => {
+      switch (recipientSortBy) {
+        case 'recipient':
+          return (a.leadName || a.leadEmail).localeCompare(b.leadName || b.leadEmail) * dir;
+        case 'company':
+          return (a.company || '').localeCompare(b.company || '') * dir;
+        case 'sender':
+          return (a.senderEmail || '').localeCompare(b.senderEmail || '') * dir;
+        case 'status':
+          return a.status.localeCompare(b.status) * dir;
+        case 'opens':
+          return ((a.openCount ?? 0) - (b.openCount ?? 0)) * dir;
+        case 'clicks':
+          return ((a.clickCount ?? 0) - (b.clickCount ?? 0)) * dir;
+        case 'filtered':
+          return ((a.filteredCount ?? 0) - (b.filteredCount ?? 0)) * dir;
+        case 'sentAt': {
+          const at = a.sentAt ? Date.parse(a.sentAt) : 0;
+          const bt = b.sentAt ? Date.parse(b.sentAt) : 0;
+          return (at - bt) * dir;
+        }
+      }
+    });
+  }, [recipientRows, recipientSortBy, recipientSortDir]);
+
   const filteredCampaigns = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return campaigns.filter((c) => {
+    const list = campaigns.filter((c) => {
       if(!!c.followParent!==followTab)return false;
       if(mode==='bulk' && !c.templateId || custom && c.templateId)return false;
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
@@ -246,7 +375,30 @@ export function CampaignsView() {
         tplName.toLowerCase().includes(q)
       );
     });
-  }, [campaigns, search, statusFilter, templateMap,followTab,mode,custom]);
+    if (!campaignSortBy) return list;
+    const dir = campaignSortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      const rate = (n: number, d: number) => (d ? n / d : 0);
+      switch (campaignSortBy) {
+        case 'name':
+          return a.name.localeCompare(b.name) * dir;
+        case 'status':
+          return a.status.localeCompare(b.status) * dir;
+        case 'delay':
+          return (a.minDelaySeconds - b.minDelaySeconds) * dir;
+        case 'sent':
+          return (a.sentCount - b.sentCount) * dir;
+        case 'openRate':
+          return (rate(a.humanOpenCount, a.sentCount) - rate(b.humanOpenCount, b.sentCount)) * dir;
+        case 'clickRate':
+          return (rate(a.humanClickCount, a.sentCount) - rate(b.humanClickCount, b.sentCount)) * dir;
+        case 'replyRate':
+          return (rate(a.replyCount, a.sentCount) - rate(b.replyCount, b.sentCount)) * dir;
+        case 'unsub':
+          return (a.unsubscribeCount - b.unsubscribeCount) * dir;
+      }
+    });
+  }, [campaigns, search, statusFilter, templateMap, followTab, mode, custom, campaignSortBy, campaignSortDir]);
 
   const toggleSender = (id: string) => {
     setSelectedSenderIds((prev) =>
@@ -575,28 +727,123 @@ export function CampaignsView() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="recipients">
+          <TabsContent value="recipients" className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative min-w-[200px] flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={recipientSearch}
+                  onChange={(e) => {
+                    setRecipientSearch(e.target.value);
+                    setRecipientCursorStack([null]);
+                  }}
+                  placeholder="Search recipient email, name, company, or sender..."
+                  className="h-9 pl-9"
+                />
+              </div>
+              <div className="w-44">
+                <Select
+                  value={recipientStatusFilter}
+                  onValueChange={(v) => {
+                    setRecipientStatusFilter(v);
+                    setRecipientCursorStack([null]);
+                  }}
+                >
+                  <SelectTrigger className="h-9 text-xs">
+                    <SelectValue placeholder="All Statuses" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Statuses</SelectItem>
+                    <SelectItem value="sent">Sent</SelectItem>
+                    <SelectItem value="delivered">Delivered</SelectItem>
+                    <SelectItem value="opened">Opened</SelectItem>
+                    <SelectItem value="clicked">Clicked</SelectItem>
+                    <SelectItem value="replied">Replied</SelectItem>
+                    <SelectItem value="unsubscribed">Unsubscribed</SelectItem>
+                    <SelectItem value="bounced">Bounced</SelectItem>
+                    <SelectItem value="queued">Queued</SelectItem>
+                    <SelectItem value="skipped">Skipped</SelectItem>
+                    <SelectItem value="failed">Failed</SelectItem>
+                    <SelectItem value="needs_review">Needs Review</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="w-28">
+                <Select
+                  value={String(recipientPageSize)}
+                  onValueChange={(v) => {
+                    setRecipientPageSize(Number(v));
+                    setRecipientCursorStack([null]);
+                  }}
+                >
+                  <SelectTrigger className="h-9 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="25">25 / page</SelectItem>
+                    <SelectItem value="50">50 / page</SelectItem>
+                    <SelectItem value="100">100 / page</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            {recipientsError && <p role="alert" className="text-sm text-destructive">{recipientsError}</p>}
             <Card>
               <CardContent className="p-0">
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Recipient</TableHead>
-                      <TableHead>Company</TableHead>
-                      <TableHead>Assigned Sender</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead>Opens</TableHead><TableHead>Clicks</TableHead><TableHead>Filtered events</TableHead><TableHead>Sent At</TableHead>
+                      {(
+                        [
+                          ['recipient', 'Recipient'],
+                          ['company', 'Company'],
+                          ['sender', 'Assigned Sender'],
+                          ['status', 'Status'],
+                          ['opens', 'Opens'],
+                          ['clicks', 'Clicks'],
+                          ['filtered', 'Filtered events'],
+                          ['sentAt', 'Sent At'],
+                        ] as const
+                      ).map(([col, label]) => {
+                        const active = recipientSortBy === col;
+                        return (
+                          <TableHead key={col}>
+                            <button
+                              type="button"
+                              onClick={() => toggleRecipientSort(col)}
+                              className="inline-flex items-center gap-1 font-medium hover:text-foreground"
+                            >
+                              {label}
+                              {active ? (
+                                recipientSortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />
+                              ) : (
+                                <ArrowUpDown className="h-3 w-3 opacity-40" />
+                              )}
+                            </button>
+                          </TableHead>
+                        );
+                      })}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {selectedCampaign.recipients.length === 0 ? (
+                    {recipientsLoading ? (
+                      Array.from({ length: 6 }).map((_, idx) => (
+                        <TableRow key={idx}>
+                          <TableCell colSpan={8} className="py-3">
+                            <Skeleton className="h-7 w-full" />
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    ) : sortedRecipients.length === 0 ? (
                       <TableRow>
                         <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">
-                          No recipients queued yet.
+                          {recipientSearch || recipientStatusFilter !== 'all'
+                            ? 'No recipients match your filters.'
+                            : 'No recipients queued yet.'}
                         </TableCell>
                       </TableRow>
                     ) : (
-                      selectedCampaign.recipients.map((rec) => (
+                      sortedRecipients.map((rec) => (
                         <TableRow key={rec.id}>
                           <TableCell>
                             <div className="font-medium">{rec.leadName}</div>
@@ -655,6 +902,33 @@ export function CampaignsView() {
                 </Table>
               </CardContent>
             </Card>
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>
+                Page {recipientCursorStack.length} · Showing {sortedRecipients.length} recipient{sortedRecipients.length === 1 ? '' : 's'}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={recipientCursorStack.length <= 1 || recipientsLoading}
+                  onClick={() => setRecipientCursorStack((s) => (s.length > 1 ? s.slice(0, -1) : s))}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> Previous
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!recipientHasMore || !recipientNextCursor || recipientsLoading}
+                  onClick={() => {
+                    if (recipientNextCursor) setRecipientCursorStack((s) => [...s, recipientNextCursor]);
+                  }}
+                >
+                  Next <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
           </TabsContent>
 
           <TabsContent value="config">
@@ -1095,14 +1369,36 @@ export function CampaignsView() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Campaign</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Delay</TableHead>
-                <TableHead className="text-right">Sent</TableHead>
-                <TableHead className="text-right">Open %</TableHead>
-                <TableHead className="text-right">Click %</TableHead>
-                <TableHead className="text-right">Reply %</TableHead>
-                <TableHead className="text-right">Unsub</TableHead>
+                {(
+                  [
+                    ['name', 'Campaign', ''],
+                    ['status', 'Status', ''],
+                    ['delay', 'Delay', ''],
+                    ['sent', 'Sent', 'text-right'],
+                    ['openRate', 'Open %', 'text-right'],
+                    ['clickRate', 'Click %', 'text-right'],
+                    ['replyRate', 'Reply %', 'text-right'],
+                    ['unsub', 'Unsub', 'text-right'],
+                  ] as const
+                ).map(([col, label, align]) => {
+                  const active = campaignSortBy === col;
+                  return (
+                    <TableHead key={col} className={align}>
+                      <button
+                        type="button"
+                        onClick={() => toggleCampaignSort(col)}
+                        className={`inline-flex items-center gap-1 font-medium hover:text-foreground ${align ? 'justify-end' : ''}`}
+                      >
+                        {label}
+                        {active ? (
+                          campaignSortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 opacity-40" />
+                        )}
+                      </button>
+                    </TableHead>
+                  );
+                })}
                 <TableHead className="text-right">Controls</TableHead>
               </TableRow>
             </TableHeader>
