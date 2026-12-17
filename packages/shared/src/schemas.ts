@@ -98,10 +98,7 @@ export const CreateTemplateSchema = z.object({
 });
 export type CreateTemplateDto = z.infer<typeof CreateTemplateSchema>;
 
-export const CreateCampaignSchema = z.object({
-  name: z.string().min(1).max(180),
-  templateId: z.string().uuid().optional(),
-  messages: z.array(z.object({
+export const CustomMessageSchema = z.object({
     email: z.string().trim().email().toLowerCase(),
     subject: z.string().trim().min(1).max(300).regex(/^[^\r\n\x00]+$/),
     remaining: z.array(z.object({
@@ -113,7 +110,12 @@ export const CreateCampaignSchema = z.object({
     days: z.number().int().min(1).max(30).default(3),
     opened: z.boolean().default(false),
     body: z.string().trim().min(1).max(8192).regex(/^[^\x00]+$/),
-  }).refine(m=>!m.remaining.length || !!m.follow,'First follow-up required')).min(1).max(10000).optional(),
+  }).refine(m=>!m.remaining.length || !!m.follow,'First follow-up required');
+
+export const CreateCampaignSchema = z.object({
+  name: z.string().min(1).max(180),
+  templateId: z.string().uuid().optional(),
+  messages: z.array(CustomMessageSchema).min(1).max(10000).optional(),
   targetAllLeads: z.boolean().default(false),
   audienceMode: z.enum(['snapshot', 'live', 'manual']).default('snapshot'),
   listIds: z.array(z.string().uuid()).default([]),

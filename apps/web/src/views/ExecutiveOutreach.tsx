@@ -1,10 +1,11 @@
 import {loadWorkspaceContacts} from '../lib/store';
 import {SequencePanel,SequenceTabs} from '../components/SequencePanel';
 import {OpenedList} from '../components/OpenedList';
+import { MessageImport } from '../components/MessageImport';
 import { CustomMessages, ready, SavedMessages, type Message } from '../components/CustomMessages';
 import { LeadCounts } from './LeadCounts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { useEffect, useState, type FormEvent } from 'react';
+import React, { useEffect, useState, type FormEvent } from 'react';
 import { Button, Card, CardContent, Input, Label, Textarea } from '../components/ui';
 import { apiFetch } from '../lib/api';
 
@@ -13,6 +14,7 @@ interface Campaign { enabledSenderCount?:number; audienceMode?:string; followPar
 interface Reply { id: string; subject: string; fromEmail: string; bodyText: string; isRead: boolean }
 
 export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
+  const formRef=React.useRef<HTMLFormElement>(null);
   const [followTab,setFollowTab]=useState(false);
   const [messages,setMessages] = useState<Message[] | null>(null);
   const [contacts,setContacts]=useState<string[] | null>(null);
@@ -115,7 +117,7 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
             }}>{label}</Button>)}
           </nav>
           <OpenedList />
-          <form className="grid gap-2 rounded-md border p-4" onSubmit={createCampaign}>
+          <form ref={formRef} className="grid gap-2 rounded-md border p-4" onSubmit={createCampaign}>
             <Label htmlFor="campaign-name">Campaign name</Label>
             <Input id="campaign-name" name="name" required />
             {messages && <>
@@ -128,7 +130,16 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
                 <option value="audience">My active contacts</option>
                 <option value="manual">Add recipients manually</option>
               </select>
-              {manualAudience || contacts ? <CustomMessages value={messages} change={setMessages} contacts={manualAudience?undefined:contacts ?? undefined}/> : <p role="status">Loading contacts…</p>}
+              {manualAudience || contacts ? <CustomMessages value={messages} change={setMessages} contacts={manualAudience?undefined:contacts ?? undefined}
+                importAction={manualAudience && <MessageImport existing={messages} senders={resources.senders} apply={batch=>{
+                  const form=formRef.current;
+                  if(!form)return;
+                  setMessages(batch.messages);
+                  if(batch.name)form.querySelector<HTMLInputElement>('#campaign-name')!.value=batch.name;
+                  if(batch.minDelaySeconds)form.querySelector<HTMLInputElement>('#campaign-delay')!.value=String(batch.minDelaySeconds);
+                  if(batch.senderIds)form.querySelectorAll<HTMLInputElement>('input[name=senderId]').forEach(input=>{input.checked=batch.senderIds!.includes(input.value);});
+                }}/>}
+              /> : <p role="status">Loading contacts…</p>}
             </>}
             {messages === null && <><Label htmlFor="campaign-template">Template</Label>
             <select id="campaign-template" name="templateId" className="rounded-md border bg-background p-2" required>
@@ -142,7 +153,7 @@ export function ExecutiveOutreach({ mode }: { mode: 'campaigns' | 'replies' }) {
             <Label htmlFor="campaign-delay">Minimum seconds between campaign emails</Label>
             <Input type="number" id="campaign-delay" name="delay" min={5} max={3600} required defaultValue={5} />
             {!custom && <p className="text-sm text-muted-foreground">Only active contacts on your own master list can receive this campaign.</p>}
-            <Button type="submit" disabled={busy || !resources.senders.length || (messages ? !messages.length || !messages.every(ready) : !resources.templates.length)}>Create campaign</Button>
+            <Button type="submit" disabled={busy || !resources.senders.length || (messages ? !messages.length || !messages.every(ready) : !resources.templates.length)}>{custom?'Save draft':'Create campaign'}</Button>
           </form>
           {custom && <SequenceTabs active={followTab} onChange={setFollowTab}/>}
           {campaigns.filter(item=>!!item.followParent===followTab && !item.templateId===custom).map(item => (

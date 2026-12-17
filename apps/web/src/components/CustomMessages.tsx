@@ -5,7 +5,8 @@ import { RecipientEditor, ready, type Message } from './RecipientEditor';
 import { Button, Input } from './ui';
 export { ready, SavedMessages, type Message } from './RecipientEditor';
 
-export function CustomMessages({value, change, contacts}: {
+export function CustomMessages({value, change, contacts, importAction}: {
+  importAction?: React.ReactNode;
   value: Message[];
   change: (rows: Message[]) => void;
   contacts?: string[];
@@ -72,7 +73,8 @@ export function CustomMessages({value, change, contacts}: {
           ? (value.length-unfinished)+' of '+value.length+' messages ready'
           : contacts ? 'No active contacts in this audience.' : 'Only the people you add here will receive this campaign.'}</p>
       </div>
-      <Button type="button" size="sm" aria-haspopup="dialog" disabled={value.length>=10000} onClick={()=>start()}>Add recipient</Button>
+      <div className="flex flex-wrap gap-2">{importAction}
+      <Button type="button" size="sm" aria-haspopup="dialog" disabled={value.length>=10000} onClick={()=>start()}>Add recipient</Button></div>
     </header>
     {!!value.length && <>
       <div className="flex flex-wrap items-center gap-2 px-4 pb-3">

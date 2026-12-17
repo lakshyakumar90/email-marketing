@@ -2,7 +2,7 @@
  * RFC-4180 compliant CSV parser handling quoted fields, embedded commas,
  * escaped double quotes (""), and CRLF/LF line endings.
  */
-export function parseCsvRecords(input: string): {
+export function parseCsvRecords(input: string, strict = false): {
   headers: string[];
   rows: Array<Record<string, string>>;
 } {
@@ -47,6 +47,7 @@ export function parseCsvRecords(input: string): {
     }
   }
 
+  if (strict && inQuotes) throw new Error("Unclosed quote in CSV. Check the last message.");
   currentRow.push(currentCell.trim());
   if (currentRow.some((c) => c.length > 0)) {
     matrix.push(currentRow);
@@ -55,7 +56,9 @@ export function parseCsvRecords(input: string): {
   if (matrix.length === 0) return { headers: [], rows: [] };
 
   const headers = matrix[0].map((h) => h.toLowerCase().replace(/\s+/g, '_'));
-  const rows = matrix.slice(1).map((cols) => {
+  if (strict && new Set(headers).size !== headers.length) throw new Error('CSV contains duplicate headers.');
+  const rows = matrix.slice(1).map((cols, index) => {
+    if (strict && cols.length !== headers.length) throw new Error('CSV row '+(index+2)+' has the wrong number of columns. Quote multiline messages and commas.');
     const obj: Record<string, string> = {};
     headers.forEach((h, idx) => {
       obj[h] = cols[idx] ?? '';

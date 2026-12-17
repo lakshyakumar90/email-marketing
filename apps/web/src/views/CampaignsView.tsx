@@ -1,5 +1,6 @@
 import {SequencePanel,SequenceTabs} from '../components/SequencePanel';
 import {OpenedList} from '../components/OpenedList';
+import { MessageImport } from '../components/MessageImport';
 import { CustomMessages, ready, SavedMessages, type Message } from '../components/CustomMessages';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -900,7 +901,17 @@ export function CampaignsView() {
             </div>
 
             {messages ? <>
-              {contactsReady && <CustomMessages value={messages} change={setMessages} contacts={manualAudience ? undefined : activeEmails}/>}
+              {contactsReady && <CustomMessages value={messages} change={setMessages} contacts={manualAudience ? undefined : activeEmails}
+                importAction={manualAudience && <MessageImport existing={messages}
+                  senders={senders.filter(s=>s.isActive).map(s=>({id:s.id,label:s.fromEmail,name:s.fromName}))}
+                  apply={batch=>{
+                    setMessages(batch.messages);
+                    if(batch.name)setName(batch.name);
+                    if(batch.minDelaySeconds)setMinDelaySeconds(String(batch.minDelaySeconds));
+                    if(batch.senderIds){setSelectedSenderIds(batch.senderIds);setSenderSelectionInitialized(true);}
+                    setSaveError('');
+                  }}/>}
+              />}
               {messages.length>10000 && <p role="alert" className="text-sm text-destructive">Custom campaigns support up to 10,000 recipients.</p>}
               {!!invalid.length && <p role="alert" className="text-sm text-destructive">{invalid.length} messages need attention. Check each subject, body, audience membership and tracking requirement. First address: {invalid[0].email}</p>}
             </> : <div className="rounded-lg border-l-4 border-emerald-600 bg-emerald-500/10 p-4 text-sm">
