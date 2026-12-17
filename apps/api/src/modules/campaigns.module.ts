@@ -260,6 +260,107 @@ export class CampaignsService {
     };
   }
 
+  async verifyRecipients(
+    workspaceId: string,
+    campaignId: string,
+    query: { cursor?: string; limit?: number },
+    ownerId?: string,
+  ) {
+    const [campaign] = await this.infra.db
+      .select({ id: campaigns.id })
+      .from(campaigns)
+      .where(and(eq(campaigns.workspaceId, workspaceId), eq(campaigns.id, campaignId), ownerId ? eq(campaigns.ownerId, ownerId) : undefined));
+    if (!campaign) throw new NotFoundException('Campaign not found');
+
+    const limit = Math.max(1, Math.min(50, query.limit ?? 25));
+    const rows = await this.infra.db
+      .select({
+        id: campaignRecipients.id,
+        leadId: campaignRecipients.leadId,
+        email: leads.email,
+      })
+      .from(campaignRecipients)
+      .innerJoin(leads, and(eq(leads.id, campaignRecipients.leadId), eq(leads.workspaceId, workspaceId)))
+      .where(and(
+        eq(campaignRecipients.campaignId, campaignId),
+        eq(campaignRecipients.status, 'queued'),
+        query.cursor ? gt(campaignRecipients.id, query.cursor) : undefined,
+      ))
+      .orderBy(asc(campaignRecipients.id))
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const items = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? items[items.length - 1].id : null;
+
+    let valid = 0;
+    let invalid = 0;
+    const permanentReasons = new Set([
+      'invalid_syntax',
+      'disposable_domain',
+      'missing_mx_record',
+      'mailbox_not_found',
+    ]);
+
+    for (let i = 0; i < items.length; i += 10) {
+      const slice = items.slice(i, i + 10);
+      await Promise.all(
+        slice.map(async (row) => {
+          const address = normalizeEmailAddress(row.email);
+          const cacheKey = `verify:email:${address}`;
+          let verdict: { safeToSend: boolean; reason: string | null } | null = null;
+          try {
+            const cached = await this.infra.redis.get(cacheKey);
+            if (cached) verdict = JSON.parse(cached) as { safeToSend: boolean; reason: string | null };
+          } catch {
+            // Ignore Redis read failures
+          }
+          if (!verdict) {
+            const report = await validateEmailPreSend(address, {
+              checkMx: process.env.NODE_ENV !== 'test',
+              verifySmtp: process.env.NODE_ENV !== 'test',
+            });
+            verdict = { safeToSend: report.safeToSend, reason: report.reason };
+            try {
+              await this.infra.redis.set(
+                cacheKey,
+                JSON.stringify(verdict),
+                'EX',
+                report.safeToSend ? 86_400 : 7 * 86_400,
+              );
+            } catch {
+              // Ignore Redis write failures
+            }
+          }
+          if (verdict.safeToSend) {
+            valid += 1;
+            return;
+          }
+          invalid += 1;
+          const reason = verdict.reason ?? 'invalid_email';
+          await this.infra.db.transaction(async (tx) => {
+            await tx
+              .update(campaignRecipients)
+              .set({ status: 'skipped', errorMessage: `Verification failed: ${reason}` })
+              .where(and(eq(campaignRecipients.id, row.id), eq(campaignRecipients.status, 'queued')));
+            if (permanentReasons.has(reason)) {
+              await tx
+                .update(leads)
+                .set({ status: 'bounced', updatedAt: new Date() })
+                .where(and(eq(leads.id, row.leadId), eq(leads.workspaceId, workspaceId)));
+              await tx
+                .insert(suppressionEntries)
+                .values({ workspaceId, pattern: address, reason: 'hard_bounce' })
+                .onConflictDoNothing();
+            }
+          });
+        }),
+      );
+    }
+
+    return { checked: items.length, valid, invalid, nextCursor, hasMore };
+  }
+
   async create(workspaceId: string, dto: CreateCampaignDto, ownerId?: string) {
     const manualAudience = dto.audienceMode === 'manual';
     if (!dto.targetAllLeads && dto.listIds.length === 0 && !manualAudience) {
@@ -284,6 +385,12 @@ export class CampaignsService {
     return this.infra.db.transaction(async tx => {
     if (manualAudience && dto.messages) {
       const emails = [...new Set(dto.messages.map(message => message.email.toLowerCase()))];
+      for (const email of emails) {
+        const check = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
+        if (!check.safeToSend) {
+          throw new BadRequestException(`Recipient ${email} failed verification (${check.reason ?? 'invalid_email'}) and cannot be added.`);
+        }
+      }
       await tx.insert(contactIdentities)
         .values(emails.map(canonicalEmail => ({ canonicalEmail })))
         .onConflictDoNothing({ target: contactIdentities.canonicalEmail });
@@ -782,27 +889,34 @@ export class CampaignsController {
   @Post('check-addresses')
   async checkAddresses(@Body() body:unknown) {
     const {emails}=parseWithZod(z.object({emails:z.array(z.string().trim().toLowerCase().max(320)).min(1).max(20)}),body);
-    const resolver=new Resolver({timeout:2000,tries:2});
-    const checks=new Map<string,Promise<string>>();
-    async function check(domain:string) {
-      try {
-        const mx=await resolver.resolveMx(domain);
-        if(mx.some(r=>r.exchange && r.exchange!=='.'))return 'Mail domain verified';
-        return mx.length?'Invalid: domain rejects mail':'Unknown: no MX record';
-      } catch(error) {
-        const code=(error as NodeJS.ErrnoException).code;
-        if(code==='ENOTFOUND')return 'Invalid: domain not found';
-        if(code==='ENODATA')return 'Unknown: no MX record';
-        return 'Unknown: DNS lookup failed';
+    return Promise.all(emails.map(async email => {
+      if (!z.string().email().max(254).safeParse(email).success || email.split('@')[0].length > 64) {
+        return { email, result: 'Invalid email format' };
       }
-    }
-    return Promise.all(emails.map(async email=>{
-      if(!z.string().email().max(254).safeParse(email).success || email.split('@')[0].length>64)
-        return {email,result:'Invalid email format'};
-      const domain=email.split('@')[1];
-      if(!checks.has(domain))checks.set(domain,check(domain));
-      return {email,result:await checks.get(domain)};
+      const report = await validateEmailPreSend(email, { checkMx: true, verifySmtp: true });
+      if (report.safeToSend) return { email, result: 'Mail domain & address verified' };
+      if (report.reason === 'missing_mx_record') return { email, result: 'Invalid: domain has no mail record' };
+      if (report.reason === 'mailbox_not_found') return { email, result: 'Invalid: mailbox not found' };
+      if (report.reason === 'disposable_domain') return { email, result: 'Invalid: disposable email' };
+      if (report.reason === 'role_sink_address') return { email, result: 'Invalid: role address' };
+      return { email, result: 'Invalid email format' };
     }));
+  }
+
+  @Post(':id/verify-recipients')
+  verifyRecipients(
+    @WorkspaceMemberParam() member: WorkspaceMember,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const dto = parseWithZod(
+      z.object({
+        cursor: z.string().uuid().optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      }).strict(),
+      body ?? {},
+    );
+    return this.service.verifyRecipients(member.workspaceId, id, dto, executiveOwner(member));
   }
 
   @Get('opened-unanswered')

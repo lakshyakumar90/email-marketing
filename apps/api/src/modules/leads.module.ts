@@ -28,6 +28,7 @@ import {
   leads,
   listLeads,
   lists,
+  suppressionEntries,
   templates,
   users,
   workspaces,
@@ -296,6 +297,107 @@ export class LeadsService {
       });
       return updated;
     });
+  }
+
+  async verifyBatch(
+    member: WorkspaceMember,
+    body: { listId?: string; leadIds?: string[]; cursor?: string; limit?: number },
+  ) {
+    const workspaceId = member.workspaceId;
+    const ownerId = member.role === 'executive' ? member.id : member.selectedExecutiveId;
+    const limit = Math.max(1, Math.min(50, body.limit ?? 25));
+
+    const conditions = [
+      eq(leads.workspaceId, workspaceId),
+      eq(leads.status, 'active'),
+      ownerId ? eq(leads.ownerId, ownerId) : undefined,
+      body.listId ? this.listMembership(workspaceId, body.listId, ownerId) : undefined,
+      body.leadIds?.length ? inArray(leads.id, body.leadIds) : undefined,
+      body.cursor ? gt(leads.id, body.cursor) : undefined,
+    ];
+
+    const rows = await this.infra.db
+      .select({ id: leads.id, email: leads.email })
+      .from(leads)
+      .where(and(...conditions))
+      .orderBy(asc(leads.id))
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const items = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? items[items.length - 1].id : null;
+
+    let valid = 0;
+    let bounced = 0;
+    const invalidExamples: Array<{ email: string; reason: string }> = [];
+    const permanentReasons = new Set([
+      'invalid_syntax',
+      'disposable_domain',
+      'missing_mx_record',
+      'mailbox_not_found',
+    ]);
+
+    for (let i = 0; i < items.length; i += 10) {
+      const slice = items.slice(i, i + 10);
+      await Promise.all(
+        slice.map(async (lead) => {
+          const address = normalizeEmailAddress(lead.email);
+          const cacheKey = `verify:email:${address}`;
+          let verdict: { safeToSend: boolean; reason: string | null } | null = null;
+          try {
+            const cached = await this.infra.redis.get(cacheKey);
+            if (cached) verdict = JSON.parse(cached) as { safeToSend: boolean; reason: string | null };
+          } catch {
+            // Ignore Redis read failures
+          }
+          if (!verdict) {
+            const report = await validateEmailPreSend(address, {
+              checkMx: process.env.NODE_ENV !== 'test',
+              verifySmtp: process.env.NODE_ENV !== 'test',
+            });
+            verdict = { safeToSend: report.safeToSend, reason: report.reason };
+            try {
+              await this.infra.redis.set(
+                cacheKey,
+                JSON.stringify(verdict),
+                'EX',
+                report.safeToSend ? 86_400 : 7 * 86_400,
+              );
+            } catch {
+              // Ignore Redis write failures
+            }
+          }
+
+          if (verdict.safeToSend) {
+            valid += 1;
+            return;
+          }
+
+          bounced += 1;
+          const reason = verdict.reason ?? 'invalid_email';
+          if (invalidExamples.length < 10) invalidExamples.push({ email: address, reason });
+
+          await this.infra.db.transaction(async (tx) => {
+            await tx
+              .update(leads)
+              .set({ status: 'bounced', updatedAt: new Date() })
+              .where(and(eq(leads.id, lead.id), eq(leads.workspaceId, workspaceId)));
+            await tx
+              .update(campaignRecipients)
+              .set({ status: 'skipped', errorMessage: `Verification failed: ${reason}` })
+              .where(and(eq(campaignRecipients.leadId, lead.id), eq(campaignRecipients.status, 'queued')));
+            if (permanentReasons.has(reason)) {
+              await tx
+                .insert(suppressionEntries)
+                .values({ workspaceId, pattern: address, reason: 'hard_bounce' })
+                .onConflictDoNothing();
+            }
+          });
+        }),
+      );
+    }
+
+    return { checked: items.length, valid, bounced, nextCursor, hasMore, invalidExamples };
   }
 
   async bulkDelete(member: WorkspaceMember, ids: string[]) {
@@ -668,6 +770,20 @@ export class LeadsController {
   update(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string, @Body() body: unknown) {
     const dto = parseWithZod(UpdateLeadSchema, body);
     return this.service.update(member, parseWithZod(z.string().uuid(), id), dto);
+  }
+
+  @Post('verify')
+  verify(@WorkspaceMemberParam() member: WorkspaceMember, @Body() body: unknown) {
+    const dto = parseWithZod(
+      z.object({
+        listId: z.string().uuid().optional(),
+        leadIds: z.array(z.string().uuid()).max(50).optional(),
+        cursor: z.string().uuid().optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      }).strict(),
+      body ?? {},
+    );
+    return this.service.verifyBatch(member, dto);
   }
 
   @Delete('bulk')

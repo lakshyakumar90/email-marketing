@@ -8,6 +8,7 @@ import {
   Pencil,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
   UserPlus,
@@ -96,6 +97,56 @@ export function LeadsListsView() {
   const [ownershipList, setOwnershipList] = useState('none');
   const [ownershipStatus, setOwnershipStatus] = useState('');
   const [ownershipBusy, setOwnershipBusy] = useState(false);
+
+  const [verifyingList, setVerifyingList] = useState(false);
+  const [verifySummary, setVerifySummary] = useState('');
+
+  async function handleVerifyMailingList() {
+    if (verifyingList) return;
+    setVerifyingList(true);
+    setVerifySummary('Verifying mailing list...');
+    let cursor: string | undefined;
+    let totalChecked = 0;
+    let totalValid = 0;
+    let totalBounced = 0;
+    const selectedListId =
+      listFilter !== 'all' && listFilter !== 'unassigned'
+        ? lists.find((l) => l.name === listFilter)?.id
+        : undefined;
+    const leadIds = selectedIds.size > 0 && selectedIds.size <= 50 ? [...selectedIds] : undefined;
+
+    try {
+      do {
+        const res = await apiFetch<{
+          checked: number;
+          valid: number;
+          bounced: number;
+          nextCursor: string | null;
+          hasMore: boolean;
+        }>('/leads/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(selectedListId ? { listId: selectedListId } : {}),
+            ...(leadIds ? { leadIds } : {}),
+            ...(cursor ? { cursor } : {}),
+            limit: 25,
+          }),
+        });
+        totalChecked += res.checked;
+        totalValid += res.valid;
+        totalBounced += res.bounced;
+        setVerifySummary(
+          `Verified ${totalChecked} contact(s): ${totalValid} valid, ${totalBounced} bounced/suppressed${res.hasMore ? '…' : '.'}`,
+        );
+        cursor = res.hasMore && res.nextCursor && !leadIds ? res.nextCursor : undefined;
+      } while (cursor);
+      setRevision((r) => r + 1);
+    } catch {
+      setVerifySummary('Could not complete mailing list verification. Please retry.');
+    } finally {
+      setVerifyingList(false);
+    }
+  }
 
   function openOwnership() {
     setOwnershipOpen(true);
@@ -439,6 +490,9 @@ export function LeadsListsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" disabled={verifyingList} onClick={() => void handleVerifyMailingList()}>
+            <ShieldCheck className="h-4 w-4" /> {verifyingList ? 'Verifying…' : 'Verify Mailing List'}
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setColumnsModalOpen(true)}>
             <Columns3 className="h-4 w-4" /> Custom Columns
           </Button>
@@ -460,6 +514,12 @@ export function LeadsListsView() {
           </Button>
         </div>
       </div>
+
+      {verifySummary && (
+        <div role="status" className="rounded-lg border border-border bg-card px-4 py-2.5 text-sm text-foreground">
+          {verifySummary}
+        </div>
+      )}
 
       <Dialog open={csvOpen} onOpenChange={setCsvOpen}>
         <DialogContent>

@@ -28,6 +28,7 @@ export class WorkspaceGuard implements CanActivate {
       const common = (req.method === 'GET' && path === '/api/v1/auth/me') ||
         (req.method === 'POST' && path === '/api/v1/auth/logout');
       const prospects = (req.method==='GET' && path==='/api/v1/lists/counts') || (['GET', 'POST'].includes(req.method) && ['/api/v1/leads', '/api/v1/lists'].includes(path)) ||
+        (req.method === 'POST' && path === '/api/v1/leads/verify') ||
         (req.method === 'PATCH' && /^\/api\/v1\/leads\/[0-9a-f-]{36}$/i.test(path)) ||
         (req.method === 'DELETE' && path === '/api/v1/leads/bulk') ||
         (['POST', 'DELETE'].includes(req.method) && /^\/api\/v1\/lists\/[0-9a-f-]{36}\/leads$/i.test(path)) ||
@@ -35,10 +36,11 @@ export class WorkspaceGuard implements CanActivate {
       const csv = (req.method === 'GET' && path === '/api/v1/leads/import/template') ||
         (req.method === 'GET' && /^\/api\/v1\/leads\/import\/csv\/[0-9a-f-]{36}(?:\/report)?$/i.test(path)) ||
         (req.method === 'POST' && ['/api/v1/leads/import/csv', '/api/v1/leads/import/csv/preview', '/api/v1/leads/import/csv/upload'].includes(path));
-      const campaign = (req.method==='POST' && path==='/api/v1/campaigns/check-addresses') || (req.method === 'GET' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/messages$/i.test(path)) || (req.method==='POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/sequence$/i.test(path)) || (['GET', 'POST'].includes(req.method) && path === '/api/v1/campaigns') ||
+      const campaign = (req.method==='POST' && path==='/api/v1/campaigns/check-addresses') || (req.method === 'GET' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/(?:messages|recipients)$/i.test(path)) || (req.method==='POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/sequence$/i.test(path)) || (['GET', 'POST'].includes(req.method) && path === '/api/v1/campaigns') ||
         (req.method === 'GET' && ['/api/v1/campaigns/resources','/api/v1/campaigns/opened-unanswered'].includes(path)) ||
         (['GET', 'PATCH'].includes(req.method) && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}$/i.test(path)) ||
-        (req.method === 'POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/(?:recipients|launch|resume|pause|cancel|complete)$/i.test(path));
+        (req.method === 'PATCH' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/messages$/i.test(path)) ||
+        (req.method === 'POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/(?:recipients|verify-recipients|launch|resume|pause|cancel|complete)$/i.test(path));
       const replies = req.method === 'GET' && ['/api/v1/unibox/replies', '/api/v1/unibox/lead-counts'].includes(path) ||
         req.method === 'PATCH' && /^\/api\/v1\/unibox\/replies\/[0-9a-f-]{36}$/i.test(path) ||
         req.method === 'POST' && /^\/api\/v1\/unibox\/replies\/[0-9a-f-]{36}\/(?:qualify|respond)$/i.test(path);

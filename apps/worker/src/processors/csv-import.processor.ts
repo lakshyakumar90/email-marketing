@@ -93,7 +93,18 @@ export function createCsvImportWorker(
             continue;
           }
           const validation = await validateEmailPreSend(email, { checkMx: false });
-          const problem = validation.safeToSend ? await domainProblem(domain) : validation.reason ?? 'invalid_email';
+          let problem = validation.safeToSend ? await domainProblem(domain) : validation.reason ?? 'invalid_email';
+          if (!problem && process.env.NODE_ENV !== 'test') {
+            const smtpCheck = await validateEmailPreSend(email, {
+              checkMx: true,
+              verifySmtp: true,
+              smtpTimeoutMs: 2500,
+              resolveMxFn: (d) => resolver.resolveMx(d),
+            });
+            if (!smtpCheck.safeToSend && smtpCheck.reason === 'mailbox_not_found') {
+              problem = 'mailbox_not_found';
+            }
+          }
           if (problem) {
             reasons.set(rowNumber, problem);
             continue;

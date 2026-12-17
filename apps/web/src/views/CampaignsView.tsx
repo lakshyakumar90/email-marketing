@@ -273,6 +273,45 @@ export function CampaignsView() {
   const [recipientsError, setRecipientsError] = useState('');
   const [recipientSortBy, setRecipientSortBy] = useState<'recipient' | 'company' | 'sender' | 'status' | 'opens' | 'clicks' | 'filtered' | 'sentAt' | null>(null);
   const [recipientSortDir, setRecipientSortDir] = useState<'asc' | 'desc'>('asc');
+  const [verifyingRecipients, setVerifyingRecipients] = useState(false);
+  const [verifyRecipientsNote, setVerifyRecipientsNote] = useState('');
+
+  const handleVerifyCampaignRecipients = async () => {
+    if (!selectedCampaign || verifyingRecipients) return;
+    setVerifyingRecipients(true);
+    setVerifyRecipientsNote('Verifying queued recipients...');
+    let cursor: string | undefined;
+    let totalChecked = 0;
+    let totalValid = 0;
+    let totalInvalid = 0;
+    try {
+      do {
+        const res = await apiFetch<{
+          checked: number;
+          valid: number;
+          invalid: number;
+          nextCursor: string | null;
+          hasMore: boolean;
+        }>(`/campaigns/${selectedCampaign.id}/verify-recipients`, {
+          method: 'POST',
+          body: JSON.stringify({ ...(cursor ? { cursor } : {}), limit: 25 }),
+        });
+        totalChecked += res.checked;
+        totalValid += res.valid;
+        totalInvalid += res.invalid;
+        setVerifyRecipientsNote(
+          `Verified ${totalChecked} queued recipient(s): ${totalValid} valid, ${totalInvalid} invalid/skipped${res.hasMore ? '…' : '.'}`,
+        );
+        cursor = res.hasMore && res.nextCursor ? res.nextCursor : undefined;
+      } while (cursor);
+      setRevision((r) => r + 1);
+      await refreshCampaigns();
+    } catch {
+      setVerifyRecipientsNote('Could not verify recipients. Please retry.');
+    } finally {
+      setVerifyingRecipients(false);
+    }
+  };
 
   const toggleRecipientSort = (col: NonNullable<typeof recipientSortBy>) => {
     if (recipientSortBy === col) {
@@ -830,7 +869,20 @@ export function CampaignsView() {
                   </SelectContent>
                 </Select>
               </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={verifyingRecipients}
+                onClick={() => void handleVerifyCampaignRecipients()}
+              >
+                <ShieldCheck className="h-4 w-4" />
+                {verifyingRecipients ? 'Verifying…' : 'Verify Mailing List'}
+              </Button>
             </div>
+            {verifyRecipientsNote && (
+              <p role="status" className="text-xs text-muted-foreground">{verifyRecipientsNote}</p>
+            )}
             {recipientsError && <p role="alert" className="text-sm text-destructive">{recipientsError}</p>}
             <Card>
               <CardContent className="p-0">
