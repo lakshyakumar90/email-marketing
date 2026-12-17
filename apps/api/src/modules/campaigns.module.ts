@@ -70,9 +70,13 @@ export class CampaignsService {
     if (!campaign) throw new NotFoundException('Campaign not found');
 
     const effectiveStatusExpr = sql<string>`CASE
-      WHEN ${campaignRecipients.status} = 'unsubscribed' OR ${leads.status} = 'unsubscribed'
-        OR EXISTS (SELECT 1 FROM tracking_events te WHERE te.recipient_id = ${campaignRecipients.id} AND te.event_type = 'unsubscribe')
-        THEN 'unsubscribed'
+      WHEN EXISTS (
+        SELECT 1 FROM suppression_entries se
+        WHERE se.workspace_id = ${workspaceId}
+          AND se.reason = 'unsubscribe'
+          AND se.pattern IN (lower(${leads.email}), '@' || split_part(lower(${leads.email}), '@', 2))
+      ) THEN 'unsubscribed'
+      WHEN ${campaignRecipients.status} = 'unsubscribed' THEN 'sent'
       WHEN ${campaignRecipients.status} = 'bounced' OR ${leads.status} = 'bounced'
         THEN 'bounced'
       ELSE ${campaignRecipients.status}
@@ -107,10 +111,20 @@ export class CampaignsService {
     ]);
 
     const metrics = await this.infra.pool.query(`SELECT
-      count(DISTINCT recipient_id) FILTER (WHERE event_type='open' AND classification='human')::int AS opens,
-      count(DISTINCT recipient_id) FILTER (WHERE event_type='click' AND classification='human')::int AS clicks,
-      count(DISTINCT recipient_id) FILTER (WHERE event_type='unsubscribe')::int AS unsubscribes
-      FROM tracking_events WHERE campaign_id=$1`, [campaignId]);
+      count(DISTINCT te.recipient_id) FILTER (WHERE te.event_type='open' AND te.classification='human')::int AS opens,
+      count(DISTINCT te.recipient_id) FILTER (WHERE te.event_type='click' AND te.classification='human')::int AS clicks,
+      count(DISTINCT te.recipient_id) FILTER (
+        WHERE te.event_type='unsubscribe'
+          AND EXISTS (
+            SELECT 1 FROM campaign_recipients cr
+            JOIN leads l ON l.id = cr.lead_id
+            JOIN suppression_entries se ON se.workspace_id = $1
+              AND se.reason = 'unsubscribe'
+              AND se.pattern IN (lower(l.email), '@' || split_part(lower(l.email), '@', 2))
+            WHERE cr.id = te.recipient_id
+          )
+      )::int AS unsubscribes
+      FROM tracking_events te WHERE te.campaign_id=$2`, [workspaceId, campaignId]);
     const { rows: [queueState] } = await this.infra.pool.query(`
       SELECT count(*) FILTER (WHERE status = 'queued')::integer AS pending,
         count(*) FILTER (WHERE status = 'skipped')::integer AS skipped,
@@ -164,9 +178,13 @@ export class CampaignsService {
 
     const limit = Math.max(1, Math.min(100, query.limit ?? 50));
     const effectiveStatusExpr = sql<string>`CASE
-      WHEN ${campaignRecipients.status} = 'unsubscribed' OR ${leads.status} = 'unsubscribed'
-        OR EXISTS (SELECT 1 FROM tracking_events te WHERE te.recipient_id = ${campaignRecipients.id} AND te.event_type = 'unsubscribe')
-        THEN 'unsubscribed'
+      WHEN EXISTS (
+        SELECT 1 FROM suppression_entries se
+        WHERE se.workspace_id = ${workspaceId}
+          AND se.reason = 'unsubscribe'
+          AND se.pattern IN (lower(${leads.email}), '@' || split_part(lower(${leads.email}), '@', 2))
+      ) THEN 'unsubscribed'
+      WHEN ${campaignRecipients.status} = 'unsubscribed' THEN 'sent'
       WHEN ${campaignRecipients.status} = 'bounced' OR ${leads.status} = 'bounced'
         THEN 'bounced'
       ELSE ${campaignRecipients.status}

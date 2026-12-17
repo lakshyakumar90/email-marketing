@@ -549,10 +549,18 @@ export class UniboxAnalyticsService {
       })
       .from(trackingEvents)
       .innerJoin(campaigns, eq(campaigns.id, trackingEvents.campaignId))
+      .innerJoin(campaignRecipients, eq(campaignRecipients.id, trackingEvents.recipientId))
+      .innerJoin(leads, eq(leads.id, campaignRecipients.leadId))
       .where(and(
         eq(trackingEvents.workspaceId, workspaceId),
         eq(campaigns.workspaceId, workspaceId),
         eq(trackingEvents.eventType, 'unsubscribe'),
+        sql`EXISTS (
+          SELECT 1 FROM suppression_entries se
+          WHERE se.workspace_id = ${workspaceId}
+            AND se.reason = 'unsubscribe'
+            AND se.pattern IN (lower(${leads.email}), '@' || split_part(lower(${leads.email}), '@', 2))
+        )`,
         ownerId ? eq(campaigns.ownerId, ownerId) : undefined,
       ));
 
