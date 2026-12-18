@@ -24,27 +24,28 @@ export interface LeadRecord {
   createdAt: string;
 }
 
-export function useListCounts(revision=0, importResult?:unknown) {
+export function useListCounts(revision=0, importResult?:unknown, pool: 'bulk' | 'custom' = 'bulk') {
   const {setLists}=useWorkspace();
   const [counts,update]=useState<{active:number;total:number}>();
   useEffect(()=>{
     const ctrl=new AbortController();
     const {signal}=ctrl;
-    void apiFetch<{active:number;total:number}>('/lists/counts',{signal})
+    void apiFetch<{active:number;total:number}>(`/lists/counts?pool=${pool}`,{signal})
       .then(data=>{if(!signal.aborted)update(data);}).catch(()=>{});
-    void apiFetch<ListRecord[]>('/lists',{signal}).then(rows=>{
-      if(!signal.aborted)setLists(previous=>previous.map(list=>{
+    void apiFetch<ListRecord[]>(`/lists?pool=${pool}`,{signal}).then(rows=>{
+      if(!signal.aborted && pool === 'bulk') setLists(previous=>previous.map(list=>{
         const row=rows.find(r=>r.id===list.id);
         return row?{...list,leadCount:row.leadCount}:list;
       }));
     }).catch(()=>{});
     return ()=>ctrl.abort();
-  },[revision,importResult,setLists]);
+  },[revision,importResult,pool,setLists]);
   return counts;
 }
 
 export interface ListRecord {
   leadCount?: number;
+  pool?: 'bulk' | 'custom';
   id: string;
   name: string;
   description: string;
@@ -355,11 +356,11 @@ export function mapCampaign(r: Record<string, unknown>): CampaignRecord {
   };
 }
 
-export async function loadWorkspaceContacts(signal: AbortSignal, listId?:string) {
+export async function loadWorkspaceContacts(signal: AbortSignal, listId?:string, pool: 'bulk' | 'custom' = 'bulk') {
   const items: ApiLead[] = [];
   let cursor: string | null = null;
   do {
-    const query = `/leads?limit=200${listId ? `&listId=${encodeURIComponent(listId)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const query = `/leads?limit=200&pool=${pool}${listId ? `&listId=${encodeURIComponent(listId)}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
     const page: { items: ApiLead[]; nextCursor: string | null } = await apiFetch(query, { signal });
     items.push(...page.items);
     cursor = page.nextCursor;

@@ -50,8 +50,12 @@ export const ReplyCategorySchema = z.enum([
 ]);
 export type ReplyCategory = z.infer<typeof ReplyCategorySchema>;
 
+export const LeadPoolSchema = z.enum(['bulk', 'custom']);
+export type LeadPool = z.infer<typeof LeadPoolSchema>;
+
 export const CreateLeadSchema = z.object({
   email: z.string().trim().email().toLowerCase(),
+  pool: LeadPoolSchema.default('bulk'),
   firstName: z.string().max(120).optional().nullable(),
   lastName: z.string().max(120).optional().nullable(),
   company: z.string().max(200).optional().nullable(),
@@ -69,6 +73,7 @@ export type UpdateLeadDto = z.infer<typeof UpdateLeadSchema>;
 export const CreateListSchema = z.object({
   name: z.string().min(1).max(160),
   description: z.string().max(500).optional().nullable(),
+  pool: LeadPoolSchema.default('bulk'),
 });
 export type CreateListDto = z.infer<typeof CreateListSchema>;
 

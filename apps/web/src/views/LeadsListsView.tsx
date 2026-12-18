@@ -49,10 +49,15 @@ export function LeadsListsView() {
   const {
     customLeadColumns,
     setCustomLeadColumns,
-    lists,
-    setLists,
+    lists: workspaceLists,
+    setLists: setWorkspaceLists,
     templates,
   } = useWorkspace();
+
+  const [pool, setPool] = useState<'bulk' | 'custom'>('bulk');
+  const [poolLists, setPoolLists] = useState(workspaceLists);
+  const lists = pool === 'bulk' ? workspaceLists : poolLists;
+  const setLists = pool === 'bulk' ? setWorkspaceLists : setPoolLists;
 
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -70,6 +75,7 @@ export function LeadsListsView() {
   // Add / Edit Contact Dialog
   const [leadModalOpen, setLeadModalOpen] = useState(false);
   const [editingLeadId, setEditingLeadId] = useState<string | null>(null);
+  const [leadFormError, setLeadFormError] = useState('');
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [company, setCompany] = useState('');
@@ -126,6 +132,7 @@ export function LeadsListsView() {
         }>('/leads/verify', {
           method: 'POST',
           body: JSON.stringify({
+            pool,
             ...(selectedListId ? { listId: selectedListId } : {}),
             ...(leadIds ? { leadIds } : {}),
             ...(cursor ? { cursor } : {}),
@@ -219,12 +226,25 @@ export function LeadsListsView() {
   const [loadingContacts, setLoadingContacts] = useState(true);
   const [contactsError, setContactsError] = useState('');
   const [revision, setRevision] = useState(0);
-  const masterCounts=useListCounts(revision,csvResult);
+  const masterCounts = useListCounts(revision, csvResult, pool);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void apiFetch<typeof poolLists>(`/lists?pool=${pool}`, { signal: ctrl.signal }).then(
+      (rows) => {
+        if (ctrl.signal.aborted) return;
+        const mapped = rows.map((l) => ({ leadCount: l.leadCount, pool: l.pool, id: l.id, name: l.name, description: l.description ?? '' }));
+        if (pool === 'bulk') setWorkspaceLists(mapped);
+        else setPoolLists(mapped);
+      },
+      () => {},
+    );
+    return () => ctrl.abort();
+  }, [pool, revision, csvResult, setWorkspaceLists]);
   useEffect(() => {
     void apiFetch<Array<{ id: string; name: string; email: string; role: string }>>('/leads/owners').then(setOwners, () => {});
   }, []);
   const listId = lists.find(list => list.name === listFilter)?.id;
-  const filters = new URLSearchParams({ limit: '50' });
+  const filters = new URLSearchParams({ limit: '50', pool });
   if (debouncedSearch) filters.set('search', debouncedSearch);
   if (listId) filters.set('listId', listId);
   if (listFilter === 'unassigned') filters.set('unassigned', 'true');
@@ -277,6 +297,7 @@ export function LeadsListsView() {
 
   const openAddLead = () => {
     setEditingLeadId(null);
+    setLeadFormError('');
     setEmail('');
     setName('');
     setCompany('');
@@ -289,6 +310,7 @@ export function LeadsListsView() {
 
   const openEditLead = (lead: LeadRecord) => {
     setEditingLeadId(lead.id);
+    setLeadFormError('');
     setEmail(lead.email);
     setName(contactName(lead));
     setCompany(lead.company);
@@ -323,6 +345,7 @@ export function LeadsListsView() {
         ? []
         : lists.filter((l) => l.name === targetListMode).map((l) => l.id);
     const payload = {
+      ...(editingLeadId ? {} : { pool }),
       email: cleaned,
       firstName: firstName.trim(),
       lastName: lastName.trim(),
@@ -333,6 +356,7 @@ export function LeadsListsView() {
       listIds,
     };
 
+    setLeadFormError('');
     try {
       await apiFetch(
         editingLeadId ? `/leads/${editingLeadId}` : '/leads',
@@ -340,8 +364,8 @@ export function LeadsListsView() {
       );
       setRevision(value => value + 1);
       setLeadModalOpen(false);
-    } catch {
-      // Leave the form open if the API is unavailable.
+    } catch (error) {
+      setLeadFormError(error instanceof Error ? error.message : 'Could not save contact.');
     }
   };
 
@@ -377,7 +401,7 @@ export function LeadsListsView() {
     try {
       const created = await apiFetch<{ id: string; name: string; description: string | null }>(
         '/lists',
-        { method: 'POST', body: JSON.stringify({ name, description: newListDesc.trim() }) },
+        { method: 'POST', body: JSON.stringify({ name, description: newListDesc.trim(), pool }) },
       );
       setLists((prev) => [
         ...prev,
@@ -447,7 +471,7 @@ export function LeadsListsView() {
     setCsvBusy(true);
     try {
       if (file.size > 25 * 1024 * 1024) throw new Error('CSV exceeds 25 MiB');
-      const preview = await apiFetch<{ importId: string; checksum: string; total: number; eligible: number; skipped: number }>('/leads/import/csv/upload', {
+      const preview = await apiFetch<{ importId: string; checksum: string; total: number; eligible: number; skipped: number }>(`/leads/import/csv/upload?pool=${pool}`, {
         method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: file,
       });
       setCsvPreview(preview);
@@ -490,6 +514,34 @@ export function LeadsListsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5">
+            <Button
+              type="button"
+              size="sm"
+              variant={pool === 'bulk' ? 'default' : 'ghost'}
+              onClick={() => {
+                setPool('bulk');
+                setListFilter('all');
+                setSelectedIds(new Set());
+                setVerifySummary('');
+              }}
+            >
+              Bulk Master List
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={pool === 'custom' ? 'default' : 'ghost'}
+              onClick={() => {
+                setPool('custom');
+                setListFilter('all');
+                setSelectedIds(new Set());
+                setVerifySummary('');
+              }}
+            >
+              Custom Master List
+            </Button>
+          </div>
           <Button variant="outline" size="sm" disabled={verifyingList} onClick={() => void handleVerifyMailingList()}>
             <ShieldCheck className="h-4 w-4" /> {verifyingList ? 'Verifying…' : 'Verify Mailing List'}
           </Button>
@@ -571,6 +623,7 @@ export function LeadsListsView() {
           <DialogFooter>
             <Button asChild>
               <a href={'/api/v1' + scopedPath('/leads/export/csv?' + new URLSearchParams({
+                pool,
                 ...(exportList !== 'all' ? {listId: exportList} : {}),
                 ...(ownerFilter !== 'all' ? {ownerId: ownerFilter} : {}),
               }))}>Download CSV</a>
@@ -944,6 +997,8 @@ export function LeadsListsView() {
               </div>
             )}
 
+            {leadFormError && <p role="alert" className="text-sm text-destructive">{leadFormError}</p>}
+
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setLeadModalOpen(false)}>
                 Cancel
@@ -1069,6 +1124,8 @@ export function LeadsListsView() {
                 placeholder="Optional segment criteria"
               />
             </div>
+            {leadFormError && <p role="alert" className="text-sm text-destructive">{leadFormError}</p>}
+
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setListModalOpen(false)}>
                 Cancel

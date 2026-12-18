@@ -37,11 +37,13 @@ export function createCampaignDispatchWorker() {
                 AND (${campaign.ownerId ?? null}::uuid IS NULL OR lst.owner_id = ${campaign.ownerId ?? null}::uuid)
             )`;
 
+        const targetPool = campaign.templateId ? 'bulk' : 'custom';
         await tx.execute(sql`
           WITH eligible AS (
             SELECT l.id, row_number() OVER (ORDER BY l.id) - 1 AS idx
             FROM leads l
             WHERE l.workspace_id = ${workspaceId}
+              AND l.pool = ${targetPool}
               AND l.status = 'active'
               AND (${campaign.ownerId ?? null}::uuid IS NULL OR l.owner_id = ${campaign.ownerId ?? null}::uuid)
               AND (${audienceFilter})

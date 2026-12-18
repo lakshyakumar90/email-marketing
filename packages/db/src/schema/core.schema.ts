@@ -48,6 +48,7 @@ export const leads = pgTable(
   {
     id: uuid('id').defaultRandom().primaryKey(),
     ownerId: uuid('owner_id'),
+    pool: text('pool').notNull().default('bulk'),
     workspaceId: uuid('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
@@ -68,8 +69,8 @@ export const leads = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => ({
-    workspaceEmailUniq: uniqueIndex('leads_workspace_email_uniq').on(t.workspaceId, t.email),
-    workspaceIdentityUniq: uniqueIndex('leads_workspace_identity_uniq').on(t.workspaceId, t.identityId),
+    workspacePoolEmailUniq: uniqueIndex('leads_workspace_pool_email_uniq').on(t.workspaceId, t.pool, t.email),
+    workspacePoolIdentityUniq: uniqueIndex('leads_workspace_pool_identity_uniq').on(t.workspaceId, t.pool, t.identityId),
     identityIdx: index('leads_identity_idx').on(t.identityId),
     workspaceCursorIdx: index('leads_workspace_id_idx').on(t.workspaceId, t.id),
     statusIdx: index('leads_status_idx').on(t.workspaceId, t.status),
@@ -81,6 +82,7 @@ export const lists = pgTable(
   {
     id: uuid('id').defaultRandom().primaryKey(),
     ownerId: uuid('owner_id'),
+    pool: text('pool').notNull().default('bulk'),
     workspaceId: uuid('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),

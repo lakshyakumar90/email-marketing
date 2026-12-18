@@ -12,17 +12,19 @@ export function createCsvImportWorker(
 ) {
   return new Worker(
     QUEUE_NAMES.CSV_IMPORT,
-    async (job: Job<{ workspaceId: string; csvText?: string; importId?: string; checksum?: string; listIds: string[] }>) => {
+    async (job: Job<{ workspaceId: string; csvText?: string; importId?: string; checksum?: string; listIds: string[]; pool?: 'bulk' | 'custom' }>) => {
       const { workspaceId, importId, checksum } = job.data;
       let csvText = job.data.csvText;
       let ownerId: string | null = null;
+      let leadPool: 'bulk' | 'custom' = job.data.pool === 'custom' ? 'custom' : 'bulk';
       if (importId) {
-        const { rows: [staged] } = await pool.query<{ csv_text: string; owner_id: string | null }>(
-          'SELECT csv_text, owner_id FROM csv_imports WHERE id = $1 AND workspace_id = $2 AND checksum = $3 AND expires_at > now()',
+        const { rows: [staged] } = await pool.query<{ csv_text: string; owner_id: string | null; pool: string | null }>(
+          'SELECT csv_text, owner_id, pool FROM csv_imports WHERE id = $1 AND workspace_id = $2 AND checksum = $3 AND expires_at > now()',
           [importId, workspaceId, checksum],
         );
         csvText = staged?.csv_text;
         ownerId = staged?.owner_id ?? null;
+        if (staged?.pool === 'custom') leadPool = 'custom';
       }
       if (csvText === undefined) throw new Error('Import preview has expired or changed');
       const listIds = [...new Set(job.data.listIds)];
@@ -117,6 +119,7 @@ export function createCsvImportWorker(
           if (name) customFields.full_name = name;
           candidates.set(rowNumber, {
             workspaceId,
+            pool: leadPool,
             ownerId,
             email,
             firstName: first_name || null,
@@ -149,7 +152,7 @@ export function createCsvImportWorker(
           }
           if (listIds.length) {
             const eligible = await tx.select({ id: lists.id }).from(lists)
-              .where(and(eq(lists.workspaceId, workspaceId), inArray(lists.id, listIds),
+              .where(and(eq(lists.workspaceId, workspaceId), eq(lists.pool, leadPool), inArray(lists.id, listIds),
                 ownerId ? eq(lists.ownerId, ownerId) : isNull(lists.ownerId))).for('share');
             if (eligible.length !== listIds.length) throw new Error('Import list is unavailable');
           }

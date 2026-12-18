@@ -37,6 +37,7 @@ import { validateEmailPreSend } from '@mailforge/email-engine';
 import {
   CreateLeadSchema,
   CursorPaginationSchema,
+  LeadPoolSchema,
   UpdateLeadSchema,
   serializeCsvRecords,
   normalizeContactColumns,
@@ -45,6 +46,7 @@ import {
   createLeadCsvParser,
   type CreateLeadDto,
   type CursorPaginationQuery,
+  type LeadPool,
   type PaginatedResponse,
   type UpdateLeadDto,
 } from '@mailforge/shared';
@@ -67,10 +69,11 @@ export class LeadsService {
   }
   async list(
     workspaceId: string,
-    query: CursorPaginationQuery & { listId?: string; unassigned?: boolean; status?: string; template?: string; ownerIdFilter?: string },
+    query: CursorPaginationQuery & { pool?: LeadPool; listId?: string; unassigned?: boolean; status?: string; template?: string; ownerIdFilter?: string },
     ownerId?: string,
   ): Promise<PaginatedResponse<typeof leads.$inferSelect & { ownerName?: string | null; ownerEmail?: string | null }>> {
-    const conditions = [eq(leads.workspaceId, workspaceId)];
+    const pool = query.pool ?? 'bulk';
+    const conditions = [eq(leads.workspaceId, workspaceId), eq(leads.pool, pool)];
     if (ownerId) {
       conditions.push(eq(leads.ownerId, ownerId), ne(leads.status, 'qualified'));
     } else if (query.ownerIdFilter === 'admin') {
@@ -159,6 +162,7 @@ export class LeadsService {
 
   async create(member: WorkspaceMember, dto: CreateLeadDto) {
     const workspaceId = member.workspaceId;
+    const pool = dto.pool ?? 'bulk';
     const email = normalizeEmailAddress(dto.email);
     const validation = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
     if (!validation.safeToSend) {
@@ -179,13 +183,14 @@ export class LeadsService {
         )).for('key share');
         if (!target) throw new NotFoundException('Eligible workspace member not found');
       }
-      await this.assertLists(tx, workspaceId, dto.listIds ?? [], targetOwnerId);
+      await this.assertLists(tx, workspaceId, dto.listIds ?? [], targetOwnerId, pool);
       const identityId = await this.resolveCanonicalIdentity(tx, email);
 
       const [inserted] = await tx
         .insert(leads)
         .values({
           workspaceId,
+          pool,
           ownerId: targetOwnerId,
           identityId,
           email,
@@ -204,26 +209,13 @@ export class LeadsService {
         const [existing] = await tx
           .select()
           .from(leads)
-          .where(and(eq(leads.workspaceId, workspaceId), eq(leads.identityId, identityId)))
+          .where(and(eq(leads.workspaceId, workspaceId), eq(leads.pool, pool), eq(leads.identityId, identityId)))
           .for('update');
-        if (!existing) throw new ConflictException('A contact with this email already exists in the workspace');
+        if (!existing) throw new ConflictException(`A contact with this email already exists in the ${pool} master list`);
         if (existing.ownerId !== targetOwnerId || existing.status === 'qualified') {
-          throw new ConflictException('A contact with this email already exists in the workspace');
+          throw new ConflictException(`A contact with this email already exists in the ${pool} master list`);
         }
-        const [updated] = await tx
-          .update(leads)
-          .set({
-            firstName: dto.firstName ?? existing.firstName,
-            lastName: dto.lastName ?? existing.lastName,
-            company: dto.company ?? existing.company,
-            website: dto.website ?? existing.website,
-            phone: dto.phone ?? existing.phone,
-            customFields: dto.customFields && Object.keys(dto.customFields).length ? dto.customFields : existing.customFields,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(leads.workspaceId, workspaceId), eq(leads.id, existing.id)))
-          .returning();
-        lead = updated;
+        throw new ConflictException(`A contact with this email already exists in the ${pool} master list`);
       }
 
       if (dto.listIds?.length) {
@@ -257,8 +249,8 @@ export class LeadsService {
         .for('update');
       if (!existing) throw new NotFoundException('Lead not found');
 
-      await this.assertLists(tx, workspaceId, dto.listIds ?? [], existing.ownerId);
-      const { listIds, ownerId: _ignoredOwner, email: rawEmail, ...fields } = dto;
+      await this.assertLists(tx, workspaceId, dto.listIds ?? [], existing.ownerId, (existing.pool as LeadPool) ?? 'bulk');
+      const { listIds, ownerId: _ignoredOwner, pool: _ignoredPool, email: rawEmail, ...fields } = dto;
       let nextIdentityId = existing.identityId;
       let nextEmail = existing.email;
       if (rawEmail !== undefined) {
@@ -272,9 +264,9 @@ export class LeadsService {
           const [collision] = await tx
             .select({ id: leads.id })
             .from(leads)
-            .where(and(eq(leads.workspaceId, workspaceId), eq(leads.identityId, nextIdentityId)));
+            .where(and(eq(leads.workspaceId, workspaceId), eq(leads.pool, existing.pool), eq(leads.identityId, nextIdentityId)));
           if (collision) {
-            throw new ConflictException('A contact with this email already exists in the workspace');
+            throw new ConflictException(`A contact with this email already exists in the ${existing.pool} master list`);
           }
         }
       }
@@ -301,14 +293,16 @@ export class LeadsService {
 
   async verifyBatch(
     member: WorkspaceMember,
-    body: { listId?: string; leadIds?: string[]; cursor?: string; limit?: number },
+    body: { pool?: LeadPool; listId?: string; leadIds?: string[]; cursor?: string; limit?: number },
   ) {
     const workspaceId = member.workspaceId;
+    const pool = body.pool ?? 'bulk';
     const ownerId = member.role === 'executive' ? member.id : member.selectedExecutiveId;
     const limit = Math.max(1, Math.min(50, body.limit ?? 25));
 
     const conditions = [
       eq(leads.workspaceId, workspaceId),
+      eq(leads.pool, pool),
       eq(leads.status, 'active'),
       ownerId ? eq(leads.ownerId, ownerId) : undefined,
       body.listId ? this.listMembership(workspaceId, body.listId, ownerId) : undefined,
@@ -419,11 +413,12 @@ export class LeadsService {
     workspaceId: string,
     ids: string[],
     ownerId?: string | null,
+    pool: LeadPool = 'bulk',
   ) {
     const uniqueIds = [...new Set(ids)];
     if (!uniqueIds.length) return;
     const rows = await db.select({ id: lists.id }).from(lists)
-      .where(and(eq(lists.workspaceId, workspaceId), inArray(lists.id, uniqueIds),
+      .where(and(eq(lists.workspaceId, workspaceId), eq(lists.pool, pool), inArray(lists.id, uniqueIds),
         ownerId === null ? isNull(lists.ownerId) : ownerId ? eq(lists.ownerId, ownerId) : undefined));
     if (rows.length !== uniqueIds.length) throw new NotFoundException('List not found');
   }
@@ -431,31 +426,33 @@ export class LeadsService {
   async enqueueCsvImport(member: WorkspaceMember, payload: { importId: string; checksum: string; listIds?: string[] }) {
     const workspaceId = member.workspaceId;
     const ownerId = member.role === 'executive' ? member.id : member.selectedExecutiveId ?? null;
-    await this.assertLists(this.infra.db, workspaceId, payload.listIds ?? [], ownerId);
-    const staged = await this.infra.pool.query(
-      'SELECT 1 FROM csv_imports WHERE id = $1 AND workspace_id = $2 AND checksum = $3 AND owner_id IS NOT DISTINCT FROM $4::uuid AND expires_at > now()',
+    const staged = await this.infra.pool.query<{ pool: LeadPool }>(
+      'SELECT pool FROM csv_imports WHERE id = $1 AND workspace_id = $2 AND checksum = $3 AND owner_id IS NOT DISTINCT FROM $4::uuid AND expires_at > now()',
       [payload.importId, workspaceId, payload.checksum, ownerId],
     );
     if (!staged.rowCount) throw new NotFoundException('Import preview has expired or changed');
+    const pool = staged.rows[0]?.pool === 'custom' ? 'custom' : 'bulk';
+    await this.assertLists(this.infra.db, workspaceId, payload.listIds ?? [], ownerId, pool);
     const job = await this.infra.queues.csvImport.add('import-csv', {
       workspaceId,
       importId: payload.importId,
       checksum: payload.checksum,
       listIds: payload.listIds ?? [],
+      pool,
     }, { jobId: payload.importId, removeOnComplete: { age: 86400 }, removeOnFail: { age: 86400 } });
     return { jobId: job.id, status: 'queued' };
   }
 
-  private async countNewAddresses(workspaceId: string, emails: Set<string>, client: Pick<typeof this.infra.pool, "query"> = this.infra.pool) {
+  private async countNewAddresses(workspaceId: string, emails: Set<string>, pool: LeadPool = 'bulk', client: Pick<typeof this.infra.pool, "query"> = this.infra.pool) {
     // Return counts only. The unique index arbitrates concurrent imports at insert time.
     const { rows } = await client.query<{ existing: number }>(
-      'SELECT count(*)::int AS existing FROM leads WHERE workspace_id = $1 AND email = ANY($2::text[])',
-      [workspaceId, [...emails]],
+      'SELECT count(*)::int AS existing FROM leads WHERE workspace_id = $1 AND pool = $2 AND email = ANY($3::text[])',
+      [workspaceId, pool, [...emails]],
     );
     return emails.size - rows[0].existing;
   }
 
-  async previewCsv(member: WorkspaceMember, csvText: string) {
+  async previewCsv(member: WorkspaceMember, csvText: string, pool: LeadPool = 'bulk') {
     let rows: Array<Record<string, string>>;
     try {
       rows = parseLeadCsv(csvText);
@@ -470,15 +467,15 @@ export class LeadsService {
     }
     const checksum = createHash('sha256').update(csvText).digest('hex');
     const { rows: [staged] } = await this.infra.pool.query<{ id: string }>(
-      'INSERT INTO csv_imports (workspace_id, checksum, csv_text, owner_id) VALUES ($1, $2, $3, $4) RETURNING id',
-      [member.workspaceId, checksum, csvText, member.role === 'executive' ? member.id : member.selectedExecutiveId ?? null],
+      'INSERT INTO csv_imports (workspace_id, checksum, csv_text, owner_id, pool) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [member.workspaceId, checksum, csvText, member.role === 'executive' ? member.id : member.selectedExecutiveId ?? null, pool],
     );
     await this.infra.pool.query('DELETE FROM csv_imports WHERE expires_at <= now()');
-    const eligible = await this.countNewAddresses(member.workspaceId, seen);
+    const eligible = await this.countNewAddresses(member.workspaceId, seen, pool);
     return { importId: staged.id, checksum, total: rows.length, eligible, skipped: rows.length - eligible };
   }
 
-  async previewCsvStream(member: WorkspaceMember, input: AsyncIterable<Buffer>) {
+  async previewCsvStream(member: WorkspaceMember, input: AsyncIterable<Buffer>, pool: LeadPool = 'bulk') {
     const client = await this.infra.pool.connect();
     const checksum = createHash('sha256');
     const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -491,9 +488,9 @@ export class LeadsService {
     try {
       await client.query('BEGIN');
       const { rows: [staged] } = await client.query<{ id: string }>(`
-        INSERT INTO csv_imports (workspace_id, owner_id, checksum, csv_text)
-        VALUES ($1, $2, '', '') RETURNING id
-      `, [member.workspaceId, member.role === 'executive' ? member.id : member.selectedExecutiveId ?? null]);
+        INSERT INTO csv_imports (workspace_id, owner_id, checksum, csv_text, pool)
+        VALUES ($1, $2, '', '', $3) RETURNING id
+      `, [member.workspaceId, member.role === 'executive' ? member.id : member.selectedExecutiveId ?? null, pool]);
 
       async function flush() {
         if (!batch.length) return;
@@ -526,7 +523,7 @@ export class LeadsService {
       await flush();
       const hash = checksum.digest('hex');
       await client.query('UPDATE csv_imports SET checksum = $2 WHERE id = $1', [staged.id, hash]);
-      const eligible = await this.countNewAddresses(member.workspaceId, seen, client);
+      const eligible = await this.countNewAddresses(member.workspaceId, seen, pool, client);
       await client.query('COMMIT');
       return { importId: staged.id, checksum: hash, total, eligible, skipped: total - eligible };
     } catch (error) {
@@ -680,7 +677,7 @@ export class LeadsService {
     );
   }
 
-  async *exportCsv(workspaceId: string, listId?: string, ownerId?: string, filter?: string) {
+  async *exportCsv(workspaceId: string, listId?: string, ownerId?: string, filter?: string, pool: LeadPool = 'bulk') {
     const headers = ['email', 'first_name', 'last_name', 'company', 'website', 'phone'];
     yield headers.join(',') + '\r\n';
     let cursor: string | undefined;
@@ -693,7 +690,7 @@ export class LeadsService {
         ))),
       ) : undefined;
       const rows: Array<typeof leads.$inferSelect> = await this.infra.db.select().from(leads)
-        .where(and(eq(leads.workspaceId, workspaceId), membership, ownerConditions, filter === 'admin' ? isNull(leads.ownerId) : filter ? eq(leads.ownerId, filter) : undefined, cursor ? gt(leads.id, cursor) : undefined))
+        .where(and(eq(leads.workspaceId, workspaceId), eq(leads.pool, pool), membership, ownerConditions, filter === 'admin' ? isNull(leads.ownerId) : filter ? eq(leads.ownerId, filter) : undefined, cursor ? gt(leads.id, cursor) : undefined))
         .orderBy(asc(leads.id)).limit(500);
       if (!rows.length) return;
       const cells = rows.map(row => ({
@@ -738,6 +735,7 @@ export class LeadsController {
     const query = parseWithZod(CursorPaginationSchema, rawQuery);
     const listId = parseWithZod(z.string().uuid().optional(), rawQuery.listId);
     const filters = parseWithZod(z.object({
+      pool: LeadPoolSchema.optional(),
       unassigned: z.literal('true').optional(),
       status: z.enum(['active', 'unsubscribed', 'bounced']).optional(),
       template: z.string().min(1).max(200).optional(),
@@ -776,6 +774,7 @@ export class LeadsController {
   verify(@WorkspaceMemberParam() member: WorkspaceMember, @Body() body: unknown) {
     const dto = parseWithZod(
       z.object({
+        pool: LeadPoolSchema.optional(),
         listId: z.string().uuid().optional(),
         leadIds: z.array(z.string().uuid()).max(50).optional(),
         cursor: z.string().uuid().optional(),
@@ -802,16 +801,17 @@ export class LeadsController {
 
   @Post('import/csv/preview')
   preview(@WorkspaceMemberParam() member: WorkspaceMember, @Body() body: unknown) {
-    const { csvText } = parseWithZod(z.object({ csvText: z.string() }).strict(), body);
-    return this.service.previewCsv(member, csvText);
+    const { csvText, pool } = parseWithZod(z.object({ csvText: z.string(), pool: LeadPoolSchema.optional() }).strict(), body);
+    return this.service.previewCsv(member, csvText, pool ?? 'bulk');
   }
 
   @Post('import/csv/upload')
-  upload(@WorkspaceMemberParam() member: WorkspaceMember, @Req() request: Request) {
+  upload(@WorkspaceMemberParam() member: WorkspaceMember, @Req() request: Request, @Query('pool') pool?: string) {
     if (!request.is(['text/csv', 'application/octet-stream'])) {
       throw new BadRequestException('Send CSV as text/csv');
     }
-    return this.service.previewCsvStream(member, request.iterator({ destroyOnReturn: false }));
+    const resolvedPool = pool ? parseWithZod(LeadPoolSchema, pool) : 'bulk';
+    return this.service.previewCsvStream(member, request.iterator({ destroyOnReturn: false }), resolvedPool);
   }
 
   @Get('import/csv/:id')
@@ -841,11 +841,12 @@ export class LeadsController {
   }
 
   @Get('export/csv')
-  async exportCsv(@WorkspaceMemberParam() member: WorkspaceMember, @Query('listId') listId?: string, @Query('ownerId') ownerId?: string) {
+  async exportCsv(@WorkspaceMemberParam() member: WorkspaceMember, @Query('listId') listId?: string, @Query('ownerId') ownerId?: string, @Query('pool') pool?: string) {
     const scope = parseWithZod(z.string().uuid().optional(), listId);
+    const resolvedPool = pool ? parseWithZod(LeadPoolSchema, pool) : 'bulk';
     const filter = member.selectedExecutiveId ?? parseWithZod(z.union([z.string().uuid(), z.literal('admin')]).optional(), ownerId);
     await this.service.recordExecutiveExport(member, scope);
-    return new StreamableFile(Readable.from(this.service.exportCsv(member.workspaceId, scope, member.role === 'executive' ? member.id : undefined, filter)), {
+    return new StreamableFile(Readable.from(this.service.exportCsv(member.workspaceId, scope, member.role === 'executive' ? member.id : undefined, filter, resolvedPool)), {
       type: 'text/csv; charset=utf-8',
       disposition: 'attachment; filename="mailforge-leads.csv"',
     });

@@ -398,7 +398,7 @@ export class CampaignsService {
         .from(contactIdentities).where(inArray(contactIdentities.canonicalEmail, emails));
       const identityByEmail = new Map(identities.map(identity => [identity.email, identity.id]));
       const existing = await tx.select({ id: leads.id, email: leads.email, status: leads.status, ownerId: leads.ownerId, identityId: leads.identityId })
-        .from(leads).where(and(eq(leads.workspaceId, workspaceId), inArray(leads.identityId, identities.map(identity => identity.id))));
+        .from(leads).where(and(eq(leads.workspaceId, workspaceId), eq(leads.pool, 'custom'), inArray(leads.identityId, identities.map(identity => identity.id))));
       const existingByEmail = new Map(existing.map(lead => [lead.email.toLowerCase(), lead]));
       for (const email of emails) {
         const lead = existingByEmail.get(email);
@@ -413,6 +413,7 @@ export class CampaignsService {
       if (missing.length) {
         await tx.insert(leads).values(missing.map(email => ({
           workspaceId,
+          pool: 'custom',
           ownerId: ownerId ?? null,
           identityId: identityByEmail.get(email)!,
           email,
@@ -452,6 +453,7 @@ export class CampaignsService {
         SELECT ${created.id}, m.email, m.subject, m.body, m.follow, m.days, m.opened,m.remaining
         FROM jsonb_to_recordset(${JSON.stringify(dto.messages)}::jsonb) AS m(email text,subject text,body text,follow text,days integer,opened boolean,remaining jsonb)
         WHERE (SELECT count(*) FROM leads l WHERE l.workspace_id = ${workspaceId}
+          AND l.pool = 'custom'
           AND (${ownerId ?? null}::uuid IS NULL OR l.owner_id = ${ownerId ?? null}::uuid)
           AND lower(l.email) = m.email AND l.status = 'active'
           AND (${dto.targetAllLeads} OR EXISTS (SELECT 1 FROM list_leads ll WHERE ll.lead_id=l.id
@@ -574,6 +576,7 @@ export class CampaignsService {
     }
 
     const isCustom = campaign.templateId === null;
+    const targetPool = isCustom ? 'custom' : 'bulk';
     const customMessages = (payload.messages ?? []).map((m) => ({
       ...m,
       email: normalizeEmailAddress(m.email),
@@ -617,6 +620,7 @@ export class CampaignsService {
         .insert(leads)
         .values(cleanEmails.map(email => ({
           workspaceId,
+          pool: targetPool,
           email,
           identityId: identityMap.get(email)!,
           ownerId: ownerId ?? null,
@@ -635,7 +639,7 @@ export class CampaignsService {
       const matched = await this.infra.db
         .select({ id: leads.id })
         .from(leads)
-        .where(and(eq(leads.workspaceId, workspaceId), inArray(leads.email, cleanEmails), ownerId ? eq(leads.ownerId, ownerId) : undefined));
+        .where(and(eq(leads.workspaceId, workspaceId), eq(leads.pool, targetPool), inArray(leads.email, cleanEmails), ownerId ? eq(leads.ownerId, ownerId) : undefined));
       for (const row of matched) resolvedLeadIds.add(row.id);
     }
 
@@ -677,6 +681,7 @@ export class CampaignsService {
           .where(
             and(
               eq(leads.workspaceId, workspaceId),
+              eq(leads.pool, targetPool),
               inArray(leads.id, Array.from(resolvedLeadIds)),
               campaign.ownerId ? eq(leads.ownerId, campaign.ownerId) : undefined,
             ),

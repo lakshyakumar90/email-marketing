@@ -109,7 +109,6 @@ export function CampaignsView() {
   const [refreshing,setRefreshing]=useState(false);
   const [refreshNote,setRefreshNote]=useState('');
   const [revision,setRevision]=useState(0);
-  const masterCounts=useListCounts(revision);
   async function refreshCampaigns(){
     if(refreshing)return;
     setRefreshing(true);
@@ -155,7 +154,18 @@ export function CampaignsView() {
   const mode = pathname.split('/')[2];
   const custom = mode === 'custom';
   const createOpen = pathname.endsWith('/new');
-  const section = custom ? 'custom' : 'bulk';
+  const section: 'bulk' | 'custom' = custom ? 'custom' : 'bulk';
+  const masterCounts = useListCounts(revision, undefined, section);
+  const [sectionLists, setSectionLists] = useState(lists);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void apiFetch<typeof lists>(`/lists?pool=${section}`, { signal: ctrl.signal }).then(
+      (rows) => { if (!ctrl.signal.aborted) setSectionLists(rows); },
+      () => {},
+    );
+    return () => ctrl.abort();
+  }, [section, revision]);
+  const audienceLists = section === 'bulk' ? lists : sectionLists;
   const scope = viewUser ? '?viewUser='+encodeURIComponent(viewUser) : '';
   const [saving,setSaving]=useState(false);
   const [saveError,setSaveError]=useState('');
@@ -213,7 +223,9 @@ export function CampaignsView() {
     setContactsError('');
     setContactsReady(false);
     setLeads([]);
-    void loadWorkspaceContacts(controller.signal, audienceMode==='all'?undefined:audienceMode).then(items => {
+    const activePool: 'bulk' | 'custom' =
+      enrollOpen && selectedCampaign ? (selectedCampaign.templateId ? 'bulk' : 'custom') : section;
+    void loadWorkspaceContacts(controller.signal, audienceMode==='all'?undefined:audienceMode, activePool).then(items => {
       if (controller.signal.aborted) return;
       setLeads(items);
       setContactsReady(true);
@@ -1374,8 +1386,8 @@ export function CampaignsView() {
                     <SelectValue placeholder="Choose audience" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">{viewUser ? 'Executive master list · active contacts' : 'Workspace master list · all active contacts'}{masterCounts && ' ('+masterCounts.active.toLocaleString()+')'}</SelectItem>
-                    {lists.map((lst) => (
+                    <SelectItem value="all">{viewUser ? `Executive ${section} master list · active contacts` : `${custom ? 'Custom' : 'Bulk'} master list · all active contacts`}{masterCounts && ' ('+masterCounts.active.toLocaleString()+')'}</SelectItem>
+                    {audienceLists.map((lst) => (
                       <SelectItem key={lst.id} value={lst.id}>
                         {lst.name} · {(lst.leadCount ?? 0).toLocaleString()} {lst.leadCount===1?'contact':'contacts'}
                       </SelectItem>
