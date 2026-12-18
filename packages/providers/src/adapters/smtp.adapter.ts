@@ -9,8 +9,9 @@ import type {
 } from '../types';
 
 export class SmtpRejectionError extends Error {
-  constructor(readonly responseCode: number, readonly mailboxNotFound = false) {
-    super(`SMTP rejected the submission (${responseCode})`);
+  constructor(readonly responseCode: number, readonly mailboxNotFound = false,
+    detail = '', readonly cooldownMs = 0) {
+    super(`SMTP rejected the submission (${responseCode})${detail ? ' · ' + detail : ''}`);
   }
 
   get retryable() {
@@ -105,9 +106,17 @@ export class SmtpAdapter implements EmailProviderAdapter {
       const code = rejection?.responseCode;
       if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600 &&
           rejection.response?.startsWith(String(code))) {
-        const mailboxNotFound = code >= 500 && rejection.command === 'RCPT TO' &&
-          /^5\d{2}[ -]5\.1\.1\b/.test(rejection.response);
-        throw new SmtpRejectionError(code, mailboxNotFound);
+        const response = rejection.response;
+        const enhanced = response.match(/^\d{3}[ -]([45]\.\d{1,3}\.\d{1,3})\b/m)?.[1];
+        const mailboxNotFound = code >= 500 && rejection.command === 'RCPT TO' && enhanced === '5.1.1';
+        const quota = enhanced === '5.4.5' || /daily (?:user )?(?:sending |send )?(?:limit|quota)|sending quota exceeded/i.test(response);
+        const policy = enhanced?.startsWith('5.7.');
+        const stage = ['RCPT TO', 'MAIL FROM', 'DATA'].includes(rejection.command ?? '') ? rejection.command : 'submission';
+        const reason = response.replace(/^\d{3}[ -]/gm, '').replace(/https?:\/\/\S+/gi, '[link]')
+          .replace(/\S+@\S+/g, '[address]').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const category = quota ? 'Sender limit · 24h sender cooldown' : policy ? 'Policy or authentication · 1h sender cooldown' : stage;
+        throw new SmtpRejectionError(code, mailboxNotFound, `${category} · ${reason}`,
+          quota ? 86_400_000 : policy ? 3_600_000 : 0);
       }
       throw error;
     }

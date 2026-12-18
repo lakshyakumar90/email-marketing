@@ -287,6 +287,30 @@ export function CampaignsView() {
   const [recipientSortDir, setRecipientSortDir] = useState<'asc' | 'desc'>('asc');
   const [verifyingRecipients, setVerifyingRecipients] = useState(false);
   const [verifyRecipientsNote, setVerifyRecipientsNote] = useState('');
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+
+  async function resendFailed(rec: CampaignRecipientRecord) {
+    if (!selectedCampaign || retryingId || rec.status !== 'failed') return;
+    if (!window.confirm(`Queue another attempt for ${rec.leadEmail}? Check the sender and resolve any limits or policy issues first. MailForge will apply the usual verification and sending limits.`)) return;
+    setRetryingId(rec.id);
+    setVerifyRecipientsNote('');
+    try {
+      const result = await apiFetch<{ paused: boolean }>(`/campaigns/${selectedCampaign.id}/retry-failed`, {
+        method: 'POST', body: JSON.stringify({ recipientId: rec.id }),
+      });
+      setVerifyRecipientsNote(result.paused
+        ? `${rec.leadEmail} queued. Resume the campaign to send.`
+        : `${rec.leadEmail} queued for verification and resend.`);
+      setRevision(r => r + 1);
+      await refreshCampaigns();
+    } catch (error) {
+      setVerifyRecipientsNote(error instanceof Error && error.message.startsWith('API 400')
+        ? 'Resend blocked. Check the campaign, contact status and suppression list.'
+        : 'Could not confirm the resend. Refresh the recipient list before trying again.');
+    } finally {
+      setRetryingId(null);
+    }
+  }
 
   const handleVerifyCampaignRecipients = async () => {
     if (!selectedCampaign || verifyingRecipients) return;
@@ -338,6 +362,7 @@ export function CampaignsView() {
 
   useEffect(() => {
     setRecipientCursorStack([null]);
+    setVerifyRecipientsNote('');
     setRecipientSearch('');
     setRecipientStatusFilter('all');
     setRecipientSortBy(null);
@@ -1005,9 +1030,19 @@ export function CampaignsView() {
                                 {rec.status.replace(/_/g, ' ')}
                               </Badge>
                               {rec.errorMessage && rec.status !== 'queued' && (
-                                <span className="text-xs text-muted-foreground" title={rec.errorMessage}>
-                                  {rec.errorMessage}
+                                <span className="max-w-sm whitespace-normal break-words text-xs text-muted-foreground" title={rec.errorMessage}>
+                                  {rec.errorMessage === 'SMTP rejected the submission (550)'
+                                    ? 'SMTP 550 · Submission rejected. The server reason was not saved.'
+                                    : rec.errorMessage}
                                 </span>
+                              )}
+                              {rec.status === 'failed' && !rec.sentAt &&
+                                (['running', 'paused', 'waiting_for_quota', 'needs_attention'].includes(selectedCampaign.status) ||
+                                  (selectedCampaign.status === 'completed' && selectedCampaign.audienceMode === 'snapshot')) && (
+                                <Button type="button" size="sm" variant="outline" disabled={retryingId !== null}
+                                  aria-label={`Resend to ${rec.leadEmail}`} onClick={() => void resendFailed(rec)}>
+                                  {retryingId === rec.id ? 'Queuing…' : 'Resend'}
+                                </Button>
                               )}
                               {rec.status==='queued' && <span className="text-xs text-muted-foreground">
                                 {selectedCampaign.status==='paused'?'Campaign paused':selectedCampaign.enabledSenderCount===0?'No enabled sender':

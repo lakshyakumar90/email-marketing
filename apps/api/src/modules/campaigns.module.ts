@@ -34,6 +34,45 @@ export class CampaignsService {
     return rows.length;
   }
 
+  async retryFailed(workspaceId: string, campaignId: string, recipientId: string, ownerId?: string) {
+    return this.infra.db.transaction(async tx => {
+      const [campaign] = await tx.select({
+        ownerId: campaigns.ownerId, status: campaigns.status, audienceMode: campaigns.audienceMode,
+        dispatchCompletedAt: campaigns.dispatchCompletedAt,
+      }).from(campaigns).where(and(
+        eq(campaigns.id, campaignId), eq(campaigns.workspaceId, workspaceId),
+        ownerId ? eq(campaigns.ownerId, ownerId) : undefined,
+      )).for('update');
+      if (!campaign) throw new NotFoundException('Campaign not found');
+      // Never reopen continuous enrollment or start a new audience dispatch.
+      if (!campaign.dispatchCompletedAt || !(campaign.status === 'running' || campaign.status === 'paused' ||
+          (campaign.status === 'completed' && campaign.audienceMode === 'snapshot'))) {
+        throw new BadRequestException('This campaign cannot accept a resend.');
+      }
+      const result = await tx.execute(sql`
+        UPDATE campaign_recipients r SET status = 'queued', smtp_retry_count = 0,
+          scheduled_send_at = now(), next_attempt_at = NULL, wait_reason = NULL,
+          error_message = NULL, message_id_header = NULL
+        FROM leads l WHERE r.id = ${recipientId} AND r.campaign_id = ${campaignId}
+          AND r.status = 'failed' AND r.sent_at IS NULL AND r.delivered_at IS NULL
+          AND r.provider_message_id IS NULL AND l.id = r.lead_id
+          AND l.workspace_id = ${workspaceId} AND l.status = 'active'
+          AND (${campaign.ownerId}::uuid IS NULL OR l.owner_id = ${campaign.ownerId})
+          AND NOT EXISTS (SELECT 1 FROM mailbox_send_ledger m WHERE m.outbound_id = 'campaign-' || r.id)
+          AND NOT EXISTS (SELECT 1 FROM suppression_entries s WHERE s.workspace_id = l.workspace_id
+            AND lower(s.pattern) IN (lower(l.email), '@' || split_part(lower(l.email), '@', 2)))
+          AND NOT EXISTS (SELECT 1 FROM campaign_recipients b WHERE b.lead_id = l.id AND b.status = 'bounced')
+        RETURNING r.id
+      `);
+      if (!result.rows.length) throw new BadRequestException('Only unsent failures for active, unsuppressed contacts can be retried.');
+      const paused = campaign.status === 'paused';
+      await tx.update(campaigns).set({
+        status: paused ? 'paused' : 'running', completedAt: null, nextReconcileAt: null,
+      }).where(eq(campaigns.id, campaignId));
+      return { queued: true, paused };
+    });
+  }
+
   async opened(workspaceId:string, ownerId?:string, cursor?:string) {
     return (await this.infra.pool.query(`
       SELECT r.id,l.email,c.name AS campaign, max(t.created_at) AS opened
@@ -932,6 +971,12 @@ export class CampaignsController {
       if (report.reason === 'role_sink_address') return { email, valid: false, reason: report.reason, result: 'Invalid: role address' };
       return { email, valid: false, reason: report.reason ?? 'invalid_syntax', result: 'Invalid email format' };
     }));
+  }
+
+  @Post(':id/retry-failed')
+  retryFailed(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string, @Body() body: unknown) {
+    const { recipientId } = parseWithZod(z.object({ recipientId: z.string().uuid() }), body);
+    return this.service.retryFailed(member.workspaceId, parseWithZod(z.string().uuid(), id), recipientId, executiveOwner(member));
   }
 
   @Post(':id/verify-recipients')

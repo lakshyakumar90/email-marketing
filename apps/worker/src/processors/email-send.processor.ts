@@ -468,8 +468,8 @@ export function createEmailSendWorker(providerFactory = createEmailProvider) {
                 }).onConflictDoNothing();
                 return;
               }
-              if (error.retryable) {
-                await setMailboxCooldown(tx, sender.id, new Date(Date.now() + 30_000));
+              if (error.cooldownMs || error.retryable) {
+                await setMailboxCooldown(tx, sender.id, new Date(Date.now() + (error.cooldownMs || 30_000)));
               }
               await tx.update(campaignRecipients).set({
                 smtpRetryCount: retryCount,

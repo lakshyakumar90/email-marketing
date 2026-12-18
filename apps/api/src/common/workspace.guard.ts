@@ -40,7 +40,7 @@ export class WorkspaceGuard implements CanActivate {
         (req.method === 'GET' && ['/api/v1/campaigns/resources','/api/v1/campaigns/opened-unanswered'].includes(path)) ||
         (['GET', 'PATCH'].includes(req.method) && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}$/i.test(path)) ||
         (req.method === 'PATCH' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/messages$/i.test(path)) ||
-        (req.method === 'POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/(?:recipients|verify-recipients|launch|resume|pause|cancel|complete)$/i.test(path));
+        (req.method === 'POST' && /^\/api\/v1\/campaigns\/[0-9a-f-]{36}\/(?:recipients|retry-failed|verify-recipients|launch|resume|pause|cancel|complete)$/i.test(path));
       const replies = req.method === 'GET' && ['/api/v1/unibox/replies', '/api/v1/unibox/lead-counts'].includes(path) ||
         req.method === 'PATCH' && /^\/api\/v1\/unibox\/replies\/[0-9a-f-]{36}$/i.test(path) ||
         req.method === 'POST' && /^\/api\/v1\/unibox\/replies\/[0-9a-f-]{36}\/(?:qualify|respond)$/i.test(path);

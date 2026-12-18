@@ -87,7 +87,7 @@ export async function getMailboxWindow(db: Pick<Database, 'execute'>, senderId: 
 
 export async function setMailboxCooldown(db: Pick<Database, 'execute'>, senderId: string, until: Date) {
   await db.execute(sql`
-    UPDATE sender_accounts SET cooldown_until = ${until} WHERE id = ${senderId}
+    UPDATE sender_accounts SET cooldown_until = greatest(cooldown_until, ${until}::timestamptz) WHERE id = ${senderId}
   `);
 }
 
