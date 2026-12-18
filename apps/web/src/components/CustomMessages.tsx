@@ -66,12 +66,11 @@ export function CustomMessages({value, change, contacts, importAction}: {
         method: 'POST',
         body: JSON.stringify({ emails: [email] }),
       });
-      if (res) {
-        setChecks((prev) => ({ ...prev, [email]: res.result }));
-        if (res.valid === false || res.result.startsWith('Invalid')) {
-          report(res.result);
-          return;
-        }
+      if (!res || res.email !== email) return report('Missing verification result. Retry.');
+      setChecks((prev) => ({ ...prev, [email]: res.result }));
+      if (res.valid !== true) {
+        report(res.result);
+        return;
       }
     } catch {
       report('Could not verify email MX record. Please retry.');
@@ -106,7 +105,7 @@ export function CustomMessages({value, change, contacts, importAction}: {
         {rows.slice(current*20,current*20+20).map(m=><li key={m.email} className="flex items-center gap-3 border-t px-4 py-3">
           <button type="button" className="min-w-0 flex-1 text-left" aria-haspopup="dialog" aria-label={'Edit message for '+m.email} onClick={()=>start(m)}>
             <strong className="block truncate font-medium">{m.email}</strong>
-            {checks[m.email] && <span className={`block text-xs font-medium ${checks[m.email].startsWith('Invalid') ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'}`}>{checks[m.email]}</span>}
+            {checks[m.email] && <span className={`block text-xs font-medium ${!checks[m.email].startsWith('Mailbox accepted') ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'}`}>{checks[m.email]}</span>}
             <span className="block truncate text-xs text-muted-foreground">{m.subject || 'Write a message'}</span>
           </button>
           <span className="text-xs">{ready(m)?'Ready':'Draft'}</span>

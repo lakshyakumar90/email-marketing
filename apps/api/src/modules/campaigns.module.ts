@@ -307,7 +307,7 @@ export class CampaignsService {
       await Promise.all(
         slice.map(async (row) => {
           const address = normalizeEmailAddress(row.email);
-          const cacheKey = `verify:email:${address}`;
+          const cacheKey = `verify:v2:email:${address}`;
           let verdict: { safeToSend: boolean; reason: string | null } | null = null;
           try {
             const cached = await this.infra.redis.get(cacheKey);
@@ -326,7 +326,7 @@ export class CampaignsService {
                 cacheKey,
                 JSON.stringify(verdict),
                 'EX',
-                report.safeToSend ? 86_400 : 7 * 86_400,
+                report.safeToSend ? 900 : 60,
               );
             } catch {
               // Ignore Redis write failures
@@ -921,8 +921,11 @@ export class CampaignsController {
       }
       const report = await validateEmailPreSend(email, { checkMx: true, verifySmtp: true });
       if (report.safeToSend) {
-        return { email, valid: true, reason: null, result: report.smtpVerified ? 'Mail domain & mailbox verified' : 'Mail domain verified' };
+        return { email, valid: true, reason: null, result: 'Mailbox accepted by mail server' };
       }
+      if (report.reason === 'dns_pending') return { email, valid: false, reason: report.reason, result: 'Unverified: DNS lookup failed. Retry later.' };
+      if (report.reason === 'smtp_unconfirmed') return { email, valid: false, reason: report.reason, result: 'Unverified: mail server did not confirm the mailbox. Retry later.' };
+      if (report.reason === 'accept_all') return { email, valid: false, reason: report.reason, result: 'Unverified: server also accepts random addresses.' };
       if (report.reason === 'missing_mx_record') return { email, valid: false, reason: report.reason, result: 'Invalid: domain has no MX record' };
       if (report.reason === 'mailbox_not_found') return { email, valid: false, reason: report.reason, result: 'Invalid: mailbox not found' };
       if (report.reason === 'disposable_domain') return { email, valid: false, reason: report.reason, result: 'Invalid: disposable email' };

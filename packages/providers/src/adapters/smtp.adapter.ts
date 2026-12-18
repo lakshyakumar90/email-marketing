@@ -9,7 +9,7 @@ import type {
 } from '../types';
 
 export class SmtpRejectionError extends Error {
-  constructor(readonly responseCode: number) {
+  constructor(readonly responseCode: number, readonly mailboxNotFound = false) {
     super(`SMTP rejected the submission (${responseCode})`);
   }
 
@@ -101,11 +101,13 @@ export class SmtpAdapter implements EmailProviderAdapter {
       });
       return { providerMessageId: info.messageId, acceptedAt: new Date() };
     } catch (error) {
-      const rejection = error as { responseCode?: number; response?: string };
+      const rejection = error as { responseCode?: number; response?: string; command?: string };
       const code = rejection?.responseCode;
       if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600 &&
           rejection.response?.startsWith(String(code))) {
-        throw new SmtpRejectionError(code);
+        const mailboxNotFound = code >= 500 && rejection.command === 'RCPT TO' &&
+          /^5\d{2}[ -]5\.1\.1\b/.test(rejection.response);
+        throw new SmtpRejectionError(code, mailboxNotFound);
       }
       throw error;
     }

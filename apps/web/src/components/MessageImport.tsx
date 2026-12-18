@@ -87,9 +87,10 @@ export function MessageImport({existing,senders,apply}:{
           method: 'POST',
           body: JSON.stringify({ emails: chunk }),
         });
-        for (const r of results) {
-          if (r.valid === false || r.result.startsWith('Invalid')) {
-            invalidMap.set(r.email.toLowerCase(), r.result);
+        for (const email of chunk) {
+          const r = results.find(row => row.email === email.toLowerCase());
+          if (r?.valid !== true) {
+            invalidMap.set(email.toLowerCase(), r?.result ?? 'Missing verification result');
           }
         }
         setVerifyProgress(`Verifying MX & mailbox records (${Math.min(i + chunk.length, emails.length)}/${emails.length})...`);
@@ -144,11 +145,11 @@ export function MessageImport({existing,senders,apply}:{
       {invalidRows.length > 0 && (
         <div className="space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
           <p className="font-semibold text-destructive">
-            {invalidRows.length} invalid address{invalidRows.length === 1 ? '' : 'es'} excluded (failed MX / mailbox check):
+            {invalidRows.length} address{invalidRows.length === 1 ? '' : 'es'} excluded after verification
           </p>
           <ul className="max-h-28 space-y-1 overflow-y-auto text-muted-foreground">
             {invalidRows.map((row) => (
-              <li key={row.email} className="truncate">
+              <li key={row.email} className="break-words">
                 <span className="font-mono text-foreground">{row.email}</span> — {row.result}
               </li>
             ))}

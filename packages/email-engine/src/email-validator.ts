@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { resolveMx as defaultResolveMx } from 'node:dns/promises';
 import type { MxRecord } from 'node:dns';
 import net from 'node:net';
@@ -54,30 +55,29 @@ export interface EmailValidationOptions {
   resolveMxFn?: (domain: string) => Promise<MxRecord[]>;
 }
 
-/**
- * Performs a lightweight SMTP RCPT TO handshake against the highest-priority MX host.
- * Returns `true` if accepted (250/251), `false` if permanently rejected (550-554),
- * or `null` when inconclusive (timeout, port 25 blocked, or 4xx greylisting).
- */
+// Require recipient acceptance and explicit rejection of a random control address.
+// Never submit DATA. Policy blocks and greylisting are inconclusive.
+type ProbeResult = 'accepted' | 'mailbox_not_found' | 'accept_all' | 'smtp_unconfirmed';
 async function probeSmtpMailbox(
   mxHost: string,
   email: string,
   timeoutMs = 4000,
-): Promise<boolean | null> {
+): Promise<ProbeResult> {
   return new Promise((resolve) => {
     let settled = false;
-    let stage: 'greeting' | 'ehlo' | 'mail' | 'rcpt' | 'done' = 'greeting';
+    let stage: 'greeting' | 'ehlo' | 'mail' | 'rcpt' | 'control' | 'done' = 'greeting';
     let buffer = '';
 
     const socket = net.createConnection({ host: mxHost, port: 25 });
-    const finish = (result: boolean | null) => {
+    const finish = (result: ProbeResult) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       socket.destroy();
       resolve(result);
     };
 
-    const timer = setTimeout(() => finish(null), timeoutMs);
+    const timer = setTimeout(() => finish('smtp_unconfirmed'), timeoutMs);
     socket.setTimeout(timeoutMs);
 
     const handleLine = (line: string) => {
@@ -93,35 +93,37 @@ async function probeSmtpMailbox(
           stage = 'ehlo';
           socket.write(`EHLO ${ehloDomain}\r\n`);
         } else {
-          finish(null);
+          finish('smtp_unconfirmed');
         }
       } else if (stage === 'ehlo') {
         if (code >= 200 && code < 300) {
           stage = 'mail';
           socket.write(`MAIL FROM:<verify@${ehloDomain}>\r\n`);
         } else {
-          finish(null);
+          finish('smtp_unconfirmed');
         }
       } else if (stage === 'mail') {
         if (code >= 200 && code < 300) {
           stage = 'rcpt';
           socket.write(`RCPT TO:<${email}>\r\n`);
         } else {
-          finish(null);
+          finish('smtp_unconfirmed');
         }
-      } else if (stage === 'rcpt') {
+      } else if (stage === 'rcpt' || stage === 'control') {
+        const accepted = code === 250 || code === 251;
+        const unknownUser = code >= 500 && code < 600 &&
+          /\b5\.1\.1\b|user unknown|unknown (?:user|recipient)|no such (?:user|mailbox)|does not exist/i.test(line);
+        if (stage === 'rcpt' && accepted) {
+          stage = 'control';
+          socket.write(`RCPT TO:<verify-${randomUUID()}@${email.split('@')[1]}>\r\n`);
+          return;
+        }
+        const control = stage === 'control';
         stage = 'done';
         socket.write('QUIT\r\n');
-        if (code === 250 || code === 251) {
-          clearTimeout(timer);
-          finish(true);
-        } else if (code >= 550 && code <= 559) {
-          clearTimeout(timer);
-          finish(false);
-        } else {
-          clearTimeout(timer);
-          finish(null);
-        }
+        if (accepted) finish('accept_all');
+        else if (unknownUser) finish(control ? 'accepted' : 'mailbox_not_found');
+        else finish('smtp_unconfirmed');
       }
     };
 
@@ -136,15 +138,15 @@ async function probeSmtpMailbox(
 
     socket.on('timeout', () => {
       clearTimeout(timer);
-      finish(null);
+      finish('smtp_unconfirmed');
     });
     socket.on('error', () => {
       clearTimeout(timer);
-      finish(null);
+      finish('smtp_unconfirmed');
     });
     socket.on('close', () => {
       clearTimeout(timer);
-      finish(null);
+      finish('smtp_unconfirmed');
     });
   });
 }
@@ -212,7 +214,7 @@ export async function validateEmailPreSend(
       hasMxRecord = validMx.length > 0;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOTFOUND' || code === 'ENODATA' || code === 'ENOTIMP') {
+      if (code === 'ENOTFOUND' || code === 'ENODATA') {
         hasMxRecord = false;
       } else {
         // Transient DNS timeout: don't falsely mark domain dead unless we have explicit NXDOMAIN/ENODATA
@@ -233,23 +235,20 @@ export async function validateEmailPreSend(
       };
     }
 
-    if (options.verifySmtp && validMx.length > 0) {
-      for (const mx of validMx.slice(0, 2)) {
-        smtpVerified = await probeSmtpMailbox(mx.exchange, email, options.smtpTimeoutMs);
-        if (smtpVerified !== null) break;
+    if (hasMxRecord === null) {
+      return { email, validSyntax, isDisposable, isRoleAddress, hasMxRecord, smtpVerified,
+        safeToSend: false, reason: 'dns_pending' };
+    }
+    if (options.verifySmtp) {
+      // Backup relays may accept every recipient without consulting the mailbox directory.
+      const outcome = await probeSmtpMailbox(validMx[0].exchange, email, options.smtpTimeoutMs)
+        .catch(() => 'smtp_unconfirmed' as const);
+      if (outcome !== 'accepted') {
+        return { email, validSyntax, isDisposable, isRoleAddress, hasMxRecord,
+          smtpVerified: outcome === 'mailbox_not_found' ? false : null,
+          safeToSend: false, reason: outcome };
       }
-      if (smtpVerified === false) {
-        return {
-          email,
-          validSyntax: true,
-          isDisposable: false,
-          isRoleAddress: false,
-          hasMxRecord: true,
-          smtpVerified: false,
-          safeToSend: false,
-          reason: 'mailbox_not_found',
-        };
-      }
+      smtpVerified = true;
     }
   }
 

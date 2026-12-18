@@ -164,7 +164,7 @@ export class LeadsService {
     const workspaceId = member.workspaceId;
     const pool = dto.pool ?? 'bulk';
     const email = normalizeEmailAddress(dto.email);
-    const validation = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
+    const validation = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test', verifySmtp: process.env.NODE_ENV !== 'test' });
     if (!validation.safeToSend) {
       throw new BadRequestException(`Email verification failed: ${validation.reason ?? 'invalid_email'}`);
     }
@@ -255,7 +255,7 @@ export class LeadsService {
       let nextEmail = existing.email;
       if (rawEmail !== undefined) {
         nextEmail = normalizeEmailAddress(rawEmail);
-        const validation = await validateEmailPreSend(nextEmail, { checkMx: process.env.NODE_ENV !== 'test' });
+        const validation = await validateEmailPreSend(nextEmail, { checkMx: process.env.NODE_ENV !== 'test', verifySmtp: process.env.NODE_ENV !== 'test' });
         if (!validation.safeToSend) {
           throw new BadRequestException(`Email verification failed: ${validation.reason ?? 'invalid_email'}`);
         }
@@ -336,7 +336,7 @@ export class LeadsService {
       await Promise.all(
         slice.map(async (lead) => {
           const address = normalizeEmailAddress(lead.email);
-          const cacheKey = `verify:email:${address}`;
+          const cacheKey = `verify:v2:email:${address}`;
           let verdict: { safeToSend: boolean; reason: string | null } | null = null;
           try {
             const cached = await this.infra.redis.get(cacheKey);
@@ -355,7 +355,7 @@ export class LeadsService {
                 cacheKey,
                 JSON.stringify(verdict),
                 'EX',
-                report.safeToSend ? 86_400 : 7 * 86_400,
+                report.safeToSend ? 900 : 60,
               );
             } catch {
               // Ignore Redis write failures
@@ -367,10 +367,11 @@ export class LeadsService {
             return;
           }
 
-          bounced += 1;
           const reason = verdict.reason ?? 'invalid_email';
           if (invalidExamples.length < 10) invalidExamples.push({ email: address, reason });
 
+          if (!permanentReasons.has(reason)) return;
+          bounced += 1;
           await this.infra.db.transaction(async (tx) => {
             await tx
               .update(leads)

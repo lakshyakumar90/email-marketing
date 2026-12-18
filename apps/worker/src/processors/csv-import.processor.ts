@@ -103,8 +103,8 @@ export function createCsvImportWorker(
               smtpTimeoutMs: 2500,
               resolveMxFn: (d) => resolver.resolveMx(d),
             });
-            if (!smtpCheck.safeToSend && smtpCheck.reason === 'mailbox_not_found') {
-              problem = 'mailbox_not_found';
+            if (!smtpCheck.safeToSend) {
+              problem = smtpCheck.reason ?? 'smtp_unconfirmed';
             }
           }
           if (problem) {
@@ -221,7 +221,7 @@ export function createCsvImportWorker(
         });
         imported += importedCount;
         skipped += slice.length - importedCount;
-        verificationPending += [...reasons.values()].filter(reason => reason === 'dns_pending').length;
+        verificationPending += [...reasons.values()].filter(reason => reason === 'dns_pending' || reason === 'smtp_unconfirmed').length;
         await job.updateProgress({ processed: imported + skipped }).catch(() => {});
       }
 

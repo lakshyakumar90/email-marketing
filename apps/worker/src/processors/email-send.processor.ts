@@ -222,7 +222,7 @@ export function createEmailSendWorker(providerFactory = createEmailProvider) {
         return;
       }
 
-      const verifyCacheKey = `verify:email:${address}`;
+      const verifyCacheKey = `verify:v2:email:${address}`;
       let verification: { safeToSend: boolean; reason: string | null } | null = null;
       try {
         const cached = await mailboxRedis.get(verifyCacheKey);
@@ -234,7 +234,7 @@ export function createEmailSendWorker(providerFactory = createEmailProvider) {
         const report = await validateEmailPreSend(address, { checkMx: true, verifySmtp: true });
         verification = { safeToSend: report.safeToSend, reason: report.reason };
         try {
-          const ttl = report.safeToSend ? 86_400 : 7 * 86_400;
+          const ttl = report.safeToSend ? 900 : 60;
           await mailboxRedis.set(verifyCacheKey, JSON.stringify(verification), 'EX', ttl);
         } catch {
           // Ignore Redis cache write errors
@@ -455,6 +455,19 @@ export function createEmailSendWorker(providerFactory = createEmailProvider) {
             const retryAt = retry ? new Date(Date.now() + 15_000 * 2 ** (retryCount - 1)) : null;
             await db.transaction(async tx => {
               await releaseMailboxSend(tx, outboundId);
+              if (error.mailboxNotFound) {
+                await tx.update(campaignRecipients)
+                  .set({ status: 'bounced', errorMessage: 'SMTP 5.1.1 recipient mailbox not found' })
+                  .where(eq(campaignRecipients.id, recipient.id));
+                await tx.update(campaigns).set({ bounceCount: sql`${campaigns.bounceCount} + 1` })
+                  .where(eq(campaigns.id, campaignId));
+                await tx.update(leads).set({ status: 'bounced', updatedAt: new Date() })
+                  .where(and(eq(leads.id, lead.id), eq(leads.workspaceId, workspaceId), eq(leads.email, lead.email)));
+                await tx.insert(suppressionEntries).values({
+                  workspaceId, pattern: address, reason: 'hard_bounce',
+                }).onConflictDoNothing();
+                return;
+              }
               if (error.retryable) {
                 await setMailboxCooldown(tx, sender.id, new Date(Date.now() + 30_000));
               }
