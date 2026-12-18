@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { apiFetch } from '../lib/api';
 import { parseCsvRecords } from '../../../../packages/shared/src/csv';
 import { CustomMessageSchema } from '../../../../packages/shared/src/schemas';
 import type { Message } from './RecipientEditor';
@@ -56,15 +57,61 @@ export function MessageImport({existing,senders,apply}:{
   const [open,toggle]=useState(false);
   const [source,setSource]=useState('');
   const [batch,preview]=useState<Batch>();
+  const [invalidRows, setInvalidRows] = useState<Array<{ email: string; result: string }>>([]);
+  const [verifyProgress, setVerifyProgress] = useState('');
   const [error,report]=useState('');
   const [busy,setBusy]=useState(false);
   const [replace,setReplace]=useState(false);
   function reset(text=''){
-    setSource(text); preview(undefined); report(''); setReplace(false);
+    setSource(text); preview(undefined); setInvalidRows([]); setVerifyProgress(''); report(''); setReplace(false);
   }
-  function review(){
-    try {preview(parseBatch(source,senders));report('');}
-    catch(e){report(e instanceof SyntaxError?'Invalid JSON. Paste the complete JSON without Markdown fences.':String((e as Error).message));}
+  async function review(){
+    let parsed: Batch;
+    try {
+      parsed = parseBatch(source, senders);
+      report('');
+    } catch (e) {
+      report(e instanceof SyntaxError ? 'Invalid JSON. Paste the complete JSON without Markdown fences.' : String((e as Error).message));
+      return;
+    }
+
+    setBusy(true);
+    setInvalidRows([]);
+    setVerifyProgress(`Verifying MX & mailbox records (0/${parsed.messages.length})...`);
+    const invalidMap = new Map<string, string>();
+    try {
+      const emails = parsed.messages.map((m) => m.email);
+      for (let i = 0; i < emails.length; i += 20) {
+        const chunk = emails.slice(i, i + 20);
+        const results = await apiFetch<Array<{ email: string; valid?: boolean; result: string }>>('/campaigns/check-addresses', {
+          method: 'POST',
+          body: JSON.stringify({ emails: chunk }),
+        });
+        for (const r of results) {
+          if (r.valid === false || r.result.startsWith('Invalid')) {
+            invalidMap.set(r.email.toLowerCase(), r.result);
+          }
+        }
+        setVerifyProgress(`Verifying MX & mailbox records (${Math.min(i + chunk.length, emails.length)}/${emails.length})...`);
+      }
+      const validMessages = parsed.messages.filter((m) => !invalidMap.has(m.email.toLowerCase()));
+      const invalidList = parsed.messages
+        .filter((m) => invalidMap.has(m.email.toLowerCase()))
+        .map((m) => ({ email: m.email, result: invalidMap.get(m.email.toLowerCase()) ?? 'Invalid' }));
+      setInvalidRows(invalidList);
+      setVerifyProgress('');
+      if (validMessages.length === 0) {
+        preview(undefined);
+        report(`All ${parsed.messages.length} email(s) failed MX/mailbox verification and were blocked.`);
+      } else {
+        preview({ ...parsed, messages: validMessages });
+      }
+    } catch {
+      setVerifyProgress('');
+      report('Could not verify email MX records. Please check your connection and retry.');
+    } finally {
+      setBusy(false);
+    }
   }
   const current=new Set(existing.map(row=>row.email.toLowerCase()));
   const conflict=batch?.messages.find(row=>current.has(row.email));
@@ -92,9 +139,24 @@ export function MessageImport({existing,senders,apply}:{
       <label className="grid min-w-0 gap-2 font-medium">Paste or edit JSON or CSV
         <textarea rows={5} spellCheck={false} disabled={busy} className="w-full rounded-md border bg-background p-3 font-mono text-xs" value={source} onChange={e=>reset(e.target.value)}/>
       </label>
+      {verifyProgress && <p role="status" className="text-xs text-muted-foreground">{verifyProgress}</p>}
       {error && <p role="alert" className="break-words text-destructive">{error}</p>}
+      {invalidRows.length > 0 && (
+        <div className="space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+          <p className="font-semibold text-destructive">
+            {invalidRows.length} invalid address{invalidRows.length === 1 ? '' : 'es'} excluded (failed MX / mailbox check):
+          </p>
+          <ul className="max-h-28 space-y-1 overflow-y-auto text-muted-foreground">
+            {invalidRows.map((row) => (
+              <li key={row.email} className="truncate">
+                <span className="font-mono text-foreground">{row.email}</span> — {row.result}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {batch && <div className="min-w-0 space-y-2 rounded-lg border p-3">
-        <strong role="status">{batch.messages.length} unique messages ready</strong>
+        <strong role="status">{batch.messages.length} verified messages ready</strong>
         {batch.name && <p className="break-words">{batch.name}</p>}
         <p>{batch.minDelaySeconds ? batch.minDelaySeconds+'s delay':'Keep current delay'} · {batch.senderIds?batch.senderIds.length+' enabled senders':'Keep current senders'}</p>
         <p className="truncate text-muted-foreground">First message · {batch.messages[0].email} · {batch.messages[0].subject}</p>
@@ -104,10 +166,10 @@ export function MessageImport({existing,senders,apply}:{
       <p className="text-muted-foreground">Only the listed recipients are included. Tracking stays as configured. Review and save the draft separately. Import never sends mail.</p>
       <DialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={()=>{reset();toggle(false);}}>Cancel</Button>
-        {batch ? <Button type="button" disabled={blocked} onClick={()=>{
+        {batch ? <Button type="button" disabled={blocked || busy} onClick={()=>{
           apply({...batch,messages:replace?batch.messages:[...existing,...batch.messages]});reset();toggle(false);
-        }}>Import {batch.messages.length} messages</Button> :
-          <Button type="button" disabled={busy||!source.trim()} onClick={review}>Review import</Button>}
+        }}>Import {batch.messages.length} verified messages</Button> :
+          <Button type="button" disabled={busy||!source.trim()} onClick={() => void review()}>{busy ? 'Verifying…' : 'Review & Verify MX'}</Button>}
       </DialogFooter>
     </DialogContent>
   </Dialog>;

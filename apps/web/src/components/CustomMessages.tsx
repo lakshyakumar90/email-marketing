@@ -26,7 +26,7 @@ export function CustomMessages({value, change, contacts, importAction}: {
     setProgress('');
     try {
       for(let i=0;i<emails.length;i+=20){
-        const results=await apiFetch<{email:string;result:string}[]>('/campaigns/check-addresses',{
+        const results=await apiFetch<{email:string;valid?:boolean;result:string}[]>('/campaigns/check-addresses',{
           method:'POST',body:JSON.stringify({emails:emails.slice(i,i+20)})
         });
         setChecks(prev=>({...prev,...Object.fromEntries(results.map(row=>[row.email,row.result]))}));
@@ -54,12 +54,31 @@ export function CustomMessages({value, change, contacts, importAction}: {
     dialog.current?.close();
     edit(null);
   }
-  function save() {
+  async function save() {
     if (!draft) return;
     const email = draft.email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return report('Enter a valid email address.');
     if (value.some(m=>m.email!==original && m.email.toLowerCase()===email)) return report('This email is already included.');
     if (!ready(draft)) return report('Complete the subject, message and any follow-ups. Use 1 to 30 days per follow-up.');
+    setChecking(true);
+    try {
+      const [res] = await apiFetch<Array<{ email: string; valid?: boolean; result: string }>>('/campaigns/check-addresses', {
+        method: 'POST',
+        body: JSON.stringify({ emails: [email] }),
+      });
+      if (res) {
+        setChecks((prev) => ({ ...prev, [email]: res.result }));
+        if (res.valid === false || res.result.startsWith('Invalid')) {
+          report(res.result);
+          return;
+        }
+      }
+    } catch {
+      report('Could not verify email MX record. Please retry.');
+      return;
+    } finally {
+      setChecking(false);
+    }
     const updated = {...draft,email};
     change(original ? value.map(m=>m.email===original ? updated : m) : [...value,updated]);
     if (!original) { search(''); filter(false); go(Math.floor(value.length/20)); }
@@ -87,7 +106,7 @@ export function CustomMessages({value, change, contacts, importAction}: {
         {rows.slice(current*20,current*20+20).map(m=><li key={m.email} className="flex items-center gap-3 border-t px-4 py-3">
           <button type="button" className="min-w-0 flex-1 text-left" aria-haspopup="dialog" aria-label={'Edit message for '+m.email} onClick={()=>start(m)}>
             <strong className="block truncate font-medium">{m.email}</strong>
-            {checks[m.email] && <span className="block text-xs font-medium">{checks[m.email]}</span>}
+            {checks[m.email] && <span className={`block text-xs font-medium ${checks[m.email].startsWith('Invalid') ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'}`}>{checks[m.email]}</span>}
             <span className="block truncate text-xs text-muted-foreground">{m.subject || 'Write a message'}</span>
           </button>
           <span className="text-xs">{ready(m)?'Ready':'Draft'}</span>
@@ -106,7 +125,7 @@ export function CustomMessages({value, change, contacts, importAction}: {
     <p className="border-t px-4 py-3 text-xs text-muted-foreground">An unsubscribe button is added automatically to every email.</p>
     {draft && createPortal(<dialog ref={dialog} aria-labelledby="recipient-title" onCancel={close}
       className="m-auto max-h-[90dvh] w-[94vw] max-w-xl rounded-xl border bg-background text-foreground shadow-xl backdrop:bg-black/60">
-      <form onSubmit={e=>{e.preventDefault();e.stopPropagation();save();}} className="text-sm">
+      <form onSubmit={e=>{e.preventDefault();e.stopPropagation();void save();}} className="text-sm">
         <div className="space-y-3 border-b p-4">
           <h2 id="recipient-title" className="text-lg font-semibold">{original?'Edit recipient':'Add recipient'}</h2>
           <label className="block">Email address<Input autoFocus required type="email" value={draft.email} onChange={e=>edit({...draft,email:e.target.value})}/></label>

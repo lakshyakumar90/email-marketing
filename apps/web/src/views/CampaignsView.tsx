@@ -608,16 +608,22 @@ export function CampaignsView() {
     setEnrolling(true);
     setEnrollError('');
     try {
+      let res: {
+        enrolled: number;
+        skipped: number;
+        rejected?: number;
+        rejectedDetails?: Array<{ email: string; reason: string }>;
+      };
       if (!selectedCampaign.templateId) {
         if (enrollCustomMessages.length === 0 || enrollCustomMessages.some((m) => !ready(m))) {
           setEnrollError('Complete each recipient email, subject, and message body.');
           return;
         }
-        await apiFetch<{ enrolled: number; skipped: number }>(`/campaigns/${selectedCampaign.id}/recipients`, {
+        res = await apiFetch<typeof res>(`/campaigns/${selectedCampaign.id}/recipients`, {
           method: 'POST',
           body: JSON.stringify({ messages: enrollCustomMessages }),
         });
-        setEnrollCustomMessages([]);
+        if (res.enrolled > 0) setEnrollCustomMessages([]);
       } else {
         const parsedEmails = enrollRawEmails
           .split(/[\n,;]+/)
@@ -628,12 +634,30 @@ export function CampaignsView() {
           setEnrollError('Select at least one lead or paste valid email addresses.');
           return;
         }
-        await apiFetch<{ enrolled: number; skipped: number }>(`/campaigns/${selectedCampaign.id}/recipients`, {
+        res = await apiFetch<typeof res>(`/campaigns/${selectedCampaign.id}/recipients`, {
           method: 'POST',
           body: JSON.stringify({ leadIds, emails: parsedEmails }),
         });
-        setEnrollLeadIds(new Set());
-        setEnrollRawEmails('');
+        if (res.enrolled > 0) {
+          setEnrollLeadIds(new Set());
+          setEnrollRawEmails('');
+        }
+      }
+      const rejectedCount = res.rejected ?? 0;
+      const sample = (res.rejectedDetails ?? [])
+        .slice(0, 3)
+        .map((d) => `${d.email} (${d.reason})`)
+        .join(', ');
+      if (res.enrolled === 0 && rejectedCount > 0) {
+        setEnrollError(`All ${rejectedCount} address(es) failed MX/mailbox verification: ${sample}`);
+        return;
+      }
+      if (rejectedCount > 0) {
+        setVerifyRecipientsNote(
+          `Enrolled ${res.enrolled} verified recipient(s); ${rejectedCount} invalid address(es) blocked${sample ? `: ${sample}` : '.'}`,
+        );
+      } else {
+        setVerifyRecipientsNote(`Enrolled ${res.enrolled} verified recipient(s).`);
       }
       setEnrollOpen(false);
       setRevision((r) => r + 1);

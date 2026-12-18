@@ -86,17 +86,19 @@ async function probeSmtpMailbox(
       // Wait for final line of multi-line SMTP response (space after 3-digit code)
       if (line.length > 3 && line[3] === '-') return;
 
+      const ehloDomain = process.env.VERIFICATION_DOMAIN?.trim() || 'chimpmail.store';
+
       if (stage === 'greeting') {
         if (code === 220) {
           stage = 'ehlo';
-          socket.write('EHLO mailforge.local\r\n');
+          socket.write(`EHLO ${ehloDomain}\r\n`);
         } else {
           finish(null);
         }
       } else if (stage === 'ehlo') {
         if (code >= 200 && code < 300) {
           stage = 'mail';
-          socket.write('MAIL FROM:<verify@mailforge.local>\r\n');
+          socket.write(`MAIL FROM:<verify@${ehloDomain}>\r\n`);
         } else {
           finish(null);
         }
@@ -232,7 +234,10 @@ export async function validateEmailPreSend(
     }
 
     if (options.verifySmtp && validMx.length > 0) {
-      smtpVerified = await probeSmtpMailbox(validMx[0].exchange, email, options.smtpTimeoutMs);
+      for (const mx of validMx.slice(0, 2)) {
+        smtpVerified = await probeSmtpMailbox(mx.exchange, email, options.smtpTimeoutMs);
+        if (smtpVerified !== null) break;
+      }
       if (smtpVerified === false) {
         return {
           email,

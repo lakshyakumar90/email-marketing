@@ -385,11 +385,18 @@ export class CampaignsService {
     return this.infra.db.transaction(async tx => {
     if (manualAudience && dto.messages) {
       const emails = [...new Set(dto.messages.map(message => message.email.toLowerCase()))];
-      for (const email of emails) {
-        const check = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
-        if (!check.safeToSend) {
-          throw new BadRequestException(`Recipient ${email} failed verification (${check.reason ?? 'invalid_email'}) and cannot be added.`);
-        }
+      for (let i = 0; i < emails.length; i += 10) {
+        await Promise.all(
+          emails.slice(i, i + 10).map(async (email) => {
+            const check = await validateEmailPreSend(email, {
+              checkMx: process.env.NODE_ENV !== 'test',
+              verifySmtp: process.env.NODE_ENV !== 'test',
+            });
+            if (!check.safeToSend) {
+              throw new BadRequestException(`Recipient ${email} failed verification (${check.reason ?? 'invalid_email'}) and cannot be added.`);
+            }
+          }),
+        );
       }
       await tx.insert(contactIdentities)
         .values(emails.map(canonicalEmail => ({ canonicalEmail })))
@@ -597,11 +604,25 @@ export class CampaignsService {
     ].filter((e) => e.includes('@'));
 
     let rejected = 0;
+    const rejectedDetails: Array<{ email: string; reason: string }> = [];
     const cleanEmails: string[] = [];
-    for (const email of [...new Set(rawEmailList)]) {
-      const check = await validateEmailPreSend(email, { checkMx: process.env.NODE_ENV !== 'test' });
-      if (check.safeToSend) cleanEmails.push(email);
-      else rejected += 1;
+    const uniqueRaw = [...new Set(rawEmailList)];
+    for (let i = 0; i < uniqueRaw.length; i += 10) {
+      await Promise.all(
+        uniqueRaw.slice(i, i + 10).map(async (email) => {
+          const check = await validateEmailPreSend(email, {
+            checkMx: process.env.NODE_ENV !== 'test',
+            verifySmtp: process.env.NODE_ENV !== 'test',
+          });
+          if (check.safeToSend) cleanEmails.push(email);
+          else {
+            rejected += 1;
+            if (rejectedDetails.length < 25) {
+              rejectedDetails.push({ email, reason: check.reason ?? 'invalid_email' });
+            }
+          }
+        }),
+      );
     }
     const cleanEmailSet = new Set(cleanEmails);
 
@@ -725,7 +746,7 @@ export class CampaignsService {
       totalRecipients: sql`(SELECT count(*) FROM campaign_recipients WHERE campaign_id = ${campaignId})`,
       nextReconcileAt: null,
     }).where(eq(campaigns.id, campaignId));
-    return { campaignId, enrolled, skipped };
+    return { campaignId, enrolled, skipped, rejected, rejectedDetails };
   }
 
   async updateMessages(
@@ -896,15 +917,17 @@ export class CampaignsController {
     const {emails}=parseWithZod(z.object({emails:z.array(z.string().trim().toLowerCase().max(320)).min(1).max(20)}),body);
     return Promise.all(emails.map(async email => {
       if (!z.string().email().max(254).safeParse(email).success || email.split('@')[0].length > 64) {
-        return { email, result: 'Invalid email format' };
+        return { email, valid: false, reason: 'invalid_syntax', result: 'Invalid email format' };
       }
       const report = await validateEmailPreSend(email, { checkMx: true, verifySmtp: true });
-      if (report.safeToSend) return { email, result: 'Mail domain & address verified' };
-      if (report.reason === 'missing_mx_record') return { email, result: 'Invalid: domain has no mail record' };
-      if (report.reason === 'mailbox_not_found') return { email, result: 'Invalid: mailbox not found' };
-      if (report.reason === 'disposable_domain') return { email, result: 'Invalid: disposable email' };
-      if (report.reason === 'role_sink_address') return { email, result: 'Invalid: role address' };
-      return { email, result: 'Invalid email format' };
+      if (report.safeToSend) {
+        return { email, valid: true, reason: null, result: report.smtpVerified ? 'Mail domain & mailbox verified' : 'Mail domain verified' };
+      }
+      if (report.reason === 'missing_mx_record') return { email, valid: false, reason: report.reason, result: 'Invalid: domain has no MX record' };
+      if (report.reason === 'mailbox_not_found') return { email, valid: false, reason: report.reason, result: 'Invalid: mailbox not found' };
+      if (report.reason === 'disposable_domain') return { email, valid: false, reason: report.reason, result: 'Invalid: disposable email' };
+      if (report.reason === 'role_sink_address') return { email, valid: false, reason: report.reason, result: 'Invalid: role address' };
+      return { email, valid: false, reason: report.reason ?? 'invalid_syntax', result: 'Invalid email format' };
     }));
   }
 
