@@ -222,7 +222,7 @@ export function createEmailSendWorker(providerFactory = createEmailProvider) {
         return;
       }
 
-      const verifyCacheKey = `verify:v2:email:${address}`;
+      const verifyCacheKey = `verify:v3:${process.env.MAILFORGE_VERIFICATION_MODE === 'mx' ? 'mx' : 'smtp'}:${address}`;
       let verification: { safeToSend: boolean; reason: string | null } | null = null;
       try {
         const cached = await mailboxRedis.get(verifyCacheKey);

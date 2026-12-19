@@ -34,7 +34,10 @@ export class CampaignsService {
     return rows.length;
   }
 
-  async retryFailed(workspaceId: string, campaignId: string, recipientId: string | null, ownerId?: string) {
+  async retryFailed(workspaceId: string, campaignId: string, recipientId: string | null, ownerId?: string,
+    recoverUnconfirmed = false) {
+    const targetStatus = recoverUnconfirmed ? 'skipped' : 'failed';
+    const targetReason = recoverUnconfirmed ? 'Verification failed: smtp_unconfirmed' : null;
     return this.infra.db.transaction(async tx => {
       const [campaign] = await tx.select({
         ownerId: campaigns.ownerId, status: campaigns.status, audienceMode: campaigns.audienceMode,
@@ -55,7 +58,8 @@ export class CampaignsService {
           scheduled_send_at = now(), next_attempt_at = NULL, wait_reason = NULL,
           error_message = NULL, message_id_header = NULL
         FROM leads l WHERE ${recipientId === null ? sql`true` : sql`r.id = ${recipientId}`} AND r.campaign_id = ${campaignId}
-          AND r.status = 'failed' AND r.sent_at IS NULL AND r.delivered_at IS NULL
+          AND r.status = ${targetStatus} AND (${targetReason}::text IS NULL OR r.error_message = ${targetReason})
+          AND r.sent_at IS NULL AND r.delivered_at IS NULL
           AND r.provider_message_id IS NULL AND l.id = r.lead_id
           AND l.workspace_id = ${workspaceId} AND l.status = 'active'
           AND (${campaign.ownerId}::uuid IS NULL OR l.owner_id = ${campaign.ownerId})
@@ -65,7 +69,8 @@ export class CampaignsService {
           AND NOT EXISTS (SELECT 1 FROM campaign_recipients b WHERE b.lead_id = l.id AND b.status = 'bounced')
         RETURNING r.id)
         SELECT (SELECT count(*)::int FROM retried) AS retried, count(*)::int AS failed
-        FROM campaign_recipients WHERE campaign_id = ${campaignId} AND status = 'failed'
+        FROM campaign_recipients WHERE campaign_id = ${campaignId} AND status = ${targetStatus}
+          AND (${targetReason}::text IS NULL OR error_message = ${targetReason})
       `);
       const { retried, failed } = result.rows[0];
       const paused = campaign.status === 'paused';
@@ -175,6 +180,7 @@ export class CampaignsService {
     const { rows: [queueState] } = await this.infra.pool.query(`
       SELECT count(*) FILTER (WHERE status = 'queued')::integer AS pending,
         count(*) FILTER (WHERE status = 'skipped')::integer AS skipped,
+        count(*) FILTER (WHERE status = 'skipped' AND error_message = 'Verification failed: smtp_unconfirmed')::integer AS unconfirmed,
         count(*) FILTER (WHERE status = 'failed')::integer AS failed,
         count(*) FILTER (WHERE status = 'needs_review')::integer AS review,
         count(*) FILTER (WHERE status = 'queued' AND wait_reason = 'mailbox_quota')::integer AS quota_waiting,
@@ -200,6 +206,7 @@ export class CampaignsService {
       enabledSenderCount,
       pendingCount: queueState.pending,
       skippedCount: queueState.skipped,
+      unconfirmedCount: queueState.unconfirmed,
       failedCount: queueState.failed,
       reviewCount: queueState.review,
       nextSendAt: queueState.next_send_at,
@@ -357,7 +364,7 @@ export class CampaignsService {
       await Promise.all(
         slice.map(async (row) => {
           const address = normalizeEmailAddress(row.email);
-          const cacheKey = `verify:v2:email:${address}`;
+          const cacheKey = `verify:v3:${process.env.MAILFORGE_VERIFICATION_MODE === 'mx' ? 'mx' : 'smtp'}:${address}`;
           let verdict: { safeToSend: boolean; reason: string | null } | null = null;
           try {
             const cached = await this.infra.redis.get(cacheKey);
@@ -971,7 +978,8 @@ export class CampaignsController {
       }
       const report = await validateEmailPreSend(email, { checkMx: true, verifySmtp: true });
       if (report.safeToSend) {
-        return { email, valid: true, reason: null, result: 'Mailbox accepted by mail server' };
+        return { email, valid: true, reason: null, smtpVerified: report.smtpVerified,
+          result: report.smtpVerified ? 'Mailbox accepted by mail server' : 'Mail domain confirmed · Individual mailbox unverified' };
       }
       if (report.reason === 'dns_pending') return { email, valid: false, reason: report.reason, result: 'Unverified: DNS lookup failed. Retry later.' };
       if (report.reason === 'smtp_unconfirmed') return { email, valid: false, reason: report.reason, result: 'Unverified: mail server did not confirm the mailbox. Retry later.' };
@@ -989,9 +997,10 @@ export class CampaignsController {
     const target = parseWithZod(z.union([
       z.object({ recipientId: z.string().uuid() }).strict(),
       z.object({ allFailed: z.literal(true) }).strict(),
+      z.object({ recoverUnconfirmed: z.literal(true) }).strict(),
     ]), body);
     return this.service.retryFailed(member.workspaceId, parseWithZod(z.string().uuid(), id),
-      'recipientId' in target ? target.recipientId : null, executiveOwner(member));
+      'recipientId' in target ? target.recipientId : null, executiveOwner(member), 'recoverUnconfirmed' in target);
   }
 
   @Post(':id/verify-recipients')

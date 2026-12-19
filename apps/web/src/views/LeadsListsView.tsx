@@ -143,7 +143,7 @@ export function LeadsListsView() {
         totalValid += res.valid;
         totalBounced += res.bounced;
         setVerifySummary(
-          `Verified ${totalChecked} contact(s): ${totalValid} valid, ${totalBounced} suppressed, ${totalChecked - totalValid - totalBounced} unconfirmed${res.hasMore ? '…' : '.'}`,
+          `Checked ${totalChecked} contact(s). ${totalValid} passed, ${totalBounced} suppressed, ${totalChecked - totalValid - totalBounced} unconfirmed${res.hasMore ? '…' : '.'}`,
         );
         cursor = res.hasMore && res.nextCursor && !leadIds ? res.nextCursor : undefined;
       } while (cursor);

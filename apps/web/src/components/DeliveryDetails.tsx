@@ -22,7 +22,7 @@ function reason(row: Row, status: Status) {
   if (!message) return 'No reason was recorded.';
   if (message === 'SMTP rejected the submission (550)') return 'SMTP 550 · The original server explanation was not saved.';
   if (message === 'Verification failed: accept_all') return 'The server accepts random addresses, so this mailbox could not be verified.';
-  if (message === 'Verification failed: smtp_unconfirmed') return 'The mail server did not confirm this mailbox.';
+  if (message === 'Verification failed: smtp_unconfirmed') return 'Mailbox check inconclusive. No message was sent. This is not a bounce.';
   if (message === 'Verification failed: dns_pending') return 'The domain lookup did not finish.';
   return message.replace(/^Verification failed: (.+)$/, (_, code: string) => 'Verification failed · ' + code.replaceAll('_', ' '));
 }
@@ -43,8 +43,10 @@ export function DeliveryDetails({ campaign, enabled, refresh }: {
   const [busy, setBusy] = useState(false);
   const [version, setVersion] = useState(0);
   const cursor = history.at(-1);
-  const canRetry = counts.failed > 0 && (['running','paused','waiting_for_quota','needs_attention'].includes(campaign.status)
+  const canQueue = (['running','paused','waiting_for_quota','needs_attention'].includes(campaign.status)
     || (campaign.status === 'completed' && campaign.audienceMode === 'snapshot'));
+  const canRetry = counts.failed > 0 && canQueue;
+  const recover = status === 'skipped' && canQueue && !!campaign.unconfirmedCount;
 
   function show(next: Status | null, ask = false) {
     if (busy) return;
@@ -70,12 +72,12 @@ export function DeliveryDetails({ campaign, enabled, refresh }: {
   }, [campaign.id, status, query, cursor, version]);
 
   async function retryAll() {
-    if (busy || !canRetry || !confirm) return;
+    if (busy || !(recover || (status === 'failed' && canRetry)) || !confirm) return;
     setBusy(true); setNotice('');
     try {
       const result = await apiFetch<{retried: number; excluded: number; paused: boolean}>(
-        `/campaigns/${campaign.id}/retry-failed`, { method: 'POST', body: JSON.stringify({ allFailed: true }) });
-      setNotice(`${result.retried} queued for retry. ${result.excluded} failed recipients excluded by safety checks.` +
+        `/campaigns/${campaign.id}/retry-failed`, { method: 'POST', body: JSON.stringify(recover ? { recoverUnconfirmed: true } : { allFailed: true }) });
+      setNotice(`${result.retried} queued. ${result.excluded} excluded by safety checks.` +
         (result.paused && result.retried ? ' Resume the campaign to send.' : ''));
       setHistory([]); setQuery('');
     } catch {
@@ -116,15 +118,16 @@ export function DeliveryDetails({ campaign, enabled, refresh }: {
           <Button variant="outline" disabled={busy} onClick={() => { setVersion(v => v + 1); void refresh(); }}>Refresh</Button>
         </div>
         {notice && <p role="status" className="rounded-md bg-muted p-3 text-sm">{notice}</p>}
-        {status === 'failed' && canRetry && (confirm ?
+        {(recover || (status === 'failed' && canRetry)) && (confirm ?
           <div className="space-y-2 rounded-md border p-3 text-sm">
-            <p>Retry all eligible failures across all pages of this campaign? Search filters do not limit this action. Bounced, skipped, under-review, suppressed and previously submitted contacts stay excluded.</p>
+            {recover ? <p>Queue up to {campaign.unconfirmedCount} recipients skipped because the mailbox check was inconclusive? This covers all pages regardless of search. Sending can begin immediately after domain and safety checks. Individual mailboxes may still bounce. Other skips, bounces and suppressed contacts stay excluded.</p> :
+              <p>Retry all eligible failures across all pages of this campaign? Search filters do not limit this action. Bounced, skipped, under-review, suppressed and previously submitted contacts stay excluded.</p>}
             <div className="flex gap-2">
-              <Button size="sm" disabled={busy} onClick={retryAll}>{busy ? 'Queuing…' : 'Confirm retry all'}</Button>
+              <Button size="sm" disabled={busy} onClick={retryAll}>{busy ? 'Queuing…' : recover ? 'Confirm and queue' : 'Confirm retry all'}</Button>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
             </div>
           </div> : <Button size="sm" variant="outline" className="justify-self-start" disabled={busy}
-            onClick={() => setConfirm(true)}>Retry all failed</Button>)}
+            onClick={() => setConfirm(true)}>{recover ? `Requeue unconfirmed (${campaign.unconfirmedCount})` : 'Retry all failed'}</Button>)}
         <div className="max-h-[40vh] min-h-24 divide-y overflow-y-auto rounded-md border text-sm">
           {error ? <p role="alert" className="p-4 text-destructive">{error}</p> :
             !page ? <div className="space-y-3 p-4">{[1,2,3].map(n => <Skeleton key={n} className="h-9"/>)}</div> :

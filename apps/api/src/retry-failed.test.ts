@@ -66,6 +66,14 @@ it.skipIf(!process.env.RESEND_TEST_DATABASE_URL)('requeues only an unsent failur
     await expect(service.retryFailed(id, id, null)).resolves.toEqual({retried: 0, excluded: 3, paused: true});
     expect((await client.query('SELECT status FROM campaigns')).rows).toEqual([{status:'paused'}]);
     expect((await client.query("SELECT count(*)::int AS n FROM campaign_recipients WHERE status IN ('bounced','skipped','needs_review')")).rows[0].n).toBe(3);
+    const recover = () => service.retryFailed(id, id, null, undefined, true);
+    await expect(recover()).resolves.toEqual({retried: 0, excluded: 0, paused: true});
+    await client.query("UPDATE campaign_recipients SET error_message='Verification failed: smtp_unconfirmed' WHERE status='skipped'");
+    await client.query("INSERT INTO suppression_entries VALUES ($1,'2@test.org')", [id]);
+    await expect(recover()).resolves.toEqual({retried: 0, excluded: 1, paused: true});
+    await client.query("DELETE FROM pg_temp.suppression_entries WHERE pattern='2@test.org'");
+    await expect(recover()).resolves.toEqual({retried: 1, excluded: 0, paused: true});
+    await expect(recover()).resolves.toEqual({retried: 0, excluded: 0, paused: true});
   } finally {
     await client.end();
   }

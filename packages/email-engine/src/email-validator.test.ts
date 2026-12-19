@@ -3,7 +3,18 @@ import net from 'node:net';
 import { afterEach, expect, it, vi } from 'vitest';
 import { validateEmailPreSend } from './email-validator';
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+it('checks DNS without opening port 25 on an MX-only deployment', async () => {
+  vi.stubEnv('MAILFORGE_VERIFICATION_MODE', 'mx');
+  const connect = vi.spyOn(net, 'createConnection').mockImplementation(() => { throw new Error('blocked'); });
+  const check = (exchange: string) => validateEmailPreSend('person@example.org', {
+    verifySmtp: true, resolveMxFn: async () => [{ exchange, priority: 0 }],
+  });
+  expect(await check('mx.example.org')).toMatchObject({ safeToSend: true, smtpVerified: null, hasMxRecord: true });
+  expect(await check('.')).toMatchObject({ safeToSend: false, reason: 'missing_mx_record' });
+  expect(connect).not.toHaveBeenCalled();
+});
 
 it('blocks transient DNS failures without declaring the mailbox dead', async () => {
   const report = await validateEmailPreSend('person@example.org', {

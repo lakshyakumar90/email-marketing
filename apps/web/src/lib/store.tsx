@@ -147,6 +147,7 @@ export interface CampaignRecipientRecord {
 }
 
 export interface CampaignRecord {
+  unconfirmedCount?: number;
   enabledSenderCount?:number; pendingCount?:number; failedCount?:number; reviewCount?:number; skippedCount?:number;
   followParent?:string;
   id: string;
@@ -319,6 +320,7 @@ export function mapCampaign(r: Record<string, unknown>): CampaignRecord {
     )
       ? String(r.status)
       : 'draft') as CampaignRecord['status'],
+    unconfirmedCount: num(r.unconfirmedCount),
     enabledSenderCount:typeof r.enabledSenderCount==="number"?r.enabledSenderCount:undefined, pendingCount:num(r.pendingCount), failedCount:num(r.failedCount), reviewCount:num(r.reviewCount), skippedCount:num(r.skippedCount),
     followParent: r.followParent ? String(r.followParent) : undefined,
     templateId: String(r.templateId ?? ''),

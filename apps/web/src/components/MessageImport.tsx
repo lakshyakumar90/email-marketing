@@ -77,7 +77,7 @@ export function MessageImport({existing,senders,apply}:{
 
     setBusy(true);
     setInvalidRows([]);
-    setVerifyProgress(`Verifying MX & mailbox records (0/${parsed.messages.length})...`);
+    setVerifyProgress(`Checking addresses and mail domains (0/${parsed.messages.length})...`);
     const invalidMap = new Map<string, string>();
     try {
       const emails = parsed.messages.map((m) => m.email);
@@ -93,7 +93,7 @@ export function MessageImport({existing,senders,apply}:{
             invalidMap.set(email.toLowerCase(), r?.result ?? 'Missing verification result');
           }
         }
-        setVerifyProgress(`Verifying MX & mailbox records (${Math.min(i + chunk.length, emails.length)}/${emails.length})...`);
+        setVerifyProgress(`Checking addresses and mail domains (${Math.min(i + chunk.length, emails.length)}/${emails.length})...`);
       }
       const validMessages = parsed.messages.filter((m) => !invalidMap.has(m.email.toLowerCase()));
       const invalidList = parsed.messages
@@ -157,7 +157,8 @@ export function MessageImport({existing,senders,apply}:{
         </div>
       )}
       {batch && <div className="min-w-0 space-y-2 rounded-lg border p-3">
-        <strong role="status">{batch.messages.length} verified messages ready</strong>
+        <strong role="status">{batch.messages.length} messages passed address and domain checks</strong>
+        <p>Domain checks cannot confirm individual mailboxes. Some addresses may still bounce.</p>
         {batch.name && <p className="break-words">{batch.name}</p>}
         <p>{batch.minDelaySeconds ? batch.minDelaySeconds+'s delay':'Keep current delay'} · {batch.senderIds?batch.senderIds.length+' enabled senders':'Keep current senders'}</p>
         <p className="truncate text-muted-foreground">First message · {batch.messages[0].email} · {batch.messages[0].subject}</p>
@@ -169,7 +170,7 @@ export function MessageImport({existing,senders,apply}:{
         <Button type="button" variant="outline" disabled={busy} onClick={()=>{reset();toggle(false);}}>Cancel</Button>
         {batch ? <Button type="button" disabled={blocked || busy} onClick={()=>{
           apply({...batch,messages:replace?batch.messages:[...existing,...batch.messages]});reset();toggle(false);
-        }}>Import {batch.messages.length} verified messages</Button> :
+        }}>Import {batch.messages.length} messages</Button> :
           <Button type="button" disabled={busy||!source.trim()} onClick={() => void review()}>{busy ? 'Verifying…' : 'Review & Verify MX'}</Button>}
       </DialogFooter>
     </DialogContent>

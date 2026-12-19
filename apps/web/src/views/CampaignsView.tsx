@@ -337,7 +337,7 @@ export function CampaignsView() {
         totalValid += res.valid;
         totalInvalid += res.invalid;
         setVerifyRecipientsNote(
-          `Verified ${totalChecked} queued recipient(s): ${totalValid} valid, ${totalInvalid} invalid/skipped${res.hasMore ? '…' : '.'}`,
+          `Checked ${totalChecked} queued recipient(s). ${totalValid} passed, ${totalInvalid} skipped${res.hasMore ? '…' : '.'}`,
         );
         cursor = res.hasMore && res.nextCursor ? res.nextCursor : undefined;
       } while (cursor);
@@ -680,10 +680,10 @@ export function CampaignsView() {
       }
       if (rejectedCount > 0) {
         setVerifyRecipientsNote(
-          `Enrolled ${res.enrolled} verified recipient(s); ${rejectedCount} invalid address(es) blocked${sample ? `: ${sample}` : '.'}`,
+          `Enrolled ${res.enrolled} recipient(s). ${rejectedCount} address(es) blocked${sample ? `: ${sample}` : '.'}`,
         );
       } else {
-        setVerifyRecipientsNote(`Enrolled ${res.enrolled} verified recipient(s).`);
+        setVerifyRecipientsNote(`Enrolled ${res.enrolled} recipient(s) after address and domain checks.`);
       }
       setEnrollOpen(false);
       setRevision((r) => r + 1);

@@ -336,7 +336,7 @@ export class LeadsService {
       await Promise.all(
         slice.map(async (lead) => {
           const address = normalizeEmailAddress(lead.email);
-          const cacheKey = `verify:v2:email:${address}`;
+          const cacheKey = `verify:v3:${process.env.MAILFORGE_VERIFICATION_MODE === 'mx' ? 'mx' : 'smtp'}:${address}`;
           let verdict: { safeToSend: boolean; reason: string | null } | null = null;
           try {
             const cached = await this.infra.redis.get(cacheKey);

@@ -239,7 +239,9 @@ export async function validateEmailPreSend(
       return { email, validSyntax, isDisposable, isRoleAddress, hasMxRecord, smtpVerified,
         safeToSend: false, reason: 'dns_pending' };
     }
-    if (options.verifySmtp) {
+    // The MX-only deployment still requires successful DNS and all local checks.
+    // smtpVerified remains null so callers never report a confirmed mailbox.
+    if (options.verifySmtp && process.env.MAILFORGE_VERIFICATION_MODE !== 'mx') {
       // Backup relays may accept every recipient without consulting the mailbox directory.
       const outcome = await probeSmtpMailbox(validMx[0].exchange, email, options.smtpTimeoutMs)
         .catch(() => 'smtp_unconfirmed' as const);
