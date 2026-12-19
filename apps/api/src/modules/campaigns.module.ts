@@ -34,7 +34,7 @@ export class CampaignsService {
     return rows.length;
   }
 
-  async retryFailed(workspaceId: string, campaignId: string, recipientId: string, ownerId?: string) {
+  async retryFailed(workspaceId: string, campaignId: string, recipientId: string | null, ownerId?: string) {
     return this.infra.db.transaction(async tx => {
       const [campaign] = await tx.select({
         ownerId: campaigns.ownerId, status: campaigns.status, audienceMode: campaigns.audienceMode,
@@ -49,11 +49,12 @@ export class CampaignsService {
           (campaign.status === 'completed' && campaign.audienceMode === 'snapshot'))) {
         throw new BadRequestException('This campaign cannot accept a resend.');
       }
-      const result = await tx.execute(sql`
+      const result = await tx.execute<{ retried: number; failed: number }>(sql`
+        WITH retried AS (
         UPDATE campaign_recipients r SET status = 'queued', smtp_retry_count = 0,
           scheduled_send_at = now(), next_attempt_at = NULL, wait_reason = NULL,
           error_message = NULL, message_id_header = NULL
-        FROM leads l WHERE r.id = ${recipientId} AND r.campaign_id = ${campaignId}
+        FROM leads l WHERE ${recipientId === null ? sql`true` : sql`r.id = ${recipientId}`} AND r.campaign_id = ${campaignId}
           AND r.status = 'failed' AND r.sent_at IS NULL AND r.delivered_at IS NULL
           AND r.provider_message_id IS NULL AND l.id = r.lead_id
           AND l.workspace_id = ${workspaceId} AND l.status = 'active'
@@ -62,14 +63,20 @@ export class CampaignsService {
           AND NOT EXISTS (SELECT 1 FROM suppression_entries s WHERE s.workspace_id = l.workspace_id
             AND lower(s.pattern) IN (lower(l.email), '@' || split_part(lower(l.email), '@', 2)))
           AND NOT EXISTS (SELECT 1 FROM campaign_recipients b WHERE b.lead_id = l.id AND b.status = 'bounced')
-        RETURNING r.id
+        RETURNING r.id)
+        SELECT (SELECT count(*)::int FROM retried) AS retried, count(*)::int AS failed
+        FROM campaign_recipients WHERE campaign_id = ${campaignId} AND status = 'failed'
       `);
-      if (!result.rows.length) throw new BadRequestException('Only unsent failures for active, unsuppressed contacts can be retried.');
+      const { retried, failed } = result.rows[0];
       const paused = campaign.status === 'paused';
+      if (!retried) {
+        if (recipientId === null) return { retried, excluded: failed, paused };
+        throw new BadRequestException('Only unsent failures for active, unsuppressed contacts can be retried.');
+      }
       await tx.update(campaigns).set({
         status: paused ? 'paused' : 'running', completedAt: null, nextReconcileAt: null,
       }).where(eq(campaigns.id, campaignId));
-      return { queued: true, paused };
+      return recipientId === null ? { retried, excluded: failed - retried, paused } : { queued: true, paused };
     });
   }
 
@@ -168,7 +175,8 @@ export class CampaignsService {
     const { rows: [queueState] } = await this.infra.pool.query(`
       SELECT count(*) FILTER (WHERE status = 'queued')::integer AS pending,
         count(*) FILTER (WHERE status = 'skipped')::integer AS skipped,
-        count(*) FILTER (WHERE status IN ('failed', 'needs_review'))::integer AS failed,
+        count(*) FILTER (WHERE status = 'failed')::integer AS failed,
+        count(*) FILTER (WHERE status = 'needs_review')::integer AS review,
         count(*) FILTER (WHERE status = 'queued' AND wait_reason = 'mailbox_quota')::integer AS quota_waiting,
         count(*) FILTER (WHERE status = 'queued' AND wait_reason IN ('sender_unavailable', 'template_unavailable'))::integer AS blocked,
         min(next_attempt_at) FILTER (WHERE status = 'queued' AND wait_reason = 'mailbox_quota') AS next_send_at
@@ -193,6 +201,7 @@ export class CampaignsService {
       pendingCount: queueState.pending,
       skippedCount: queueState.skipped,
       failedCount: queueState.failed,
+      reviewCount: queueState.review,
       nextSendAt: queueState.next_send_at,
       totalHumanOpenCount: campaign.humanOpenCount,
       totalHumanClickCount: campaign.humanClickCount,
@@ -207,7 +216,7 @@ export class CampaignsService {
   async listRecipients(
     workspaceId: string,
     campaignId: string,
-    query: { cursor?: string; limit?: number; status?: string; search?: string },
+    query: { cursor?: string; limit?: number; status?: string; search?: string; delivery?: string },
     ownerId?: string,
   ) {
     const [campaign] = await this.infra.db
@@ -236,20 +245,22 @@ export class CampaignsService {
       query.cursor ? gt(campaignRecipients.id, query.cursor) : undefined,
     ];
 
-    if (query.status && query.status !== 'all') {
+    if (query.delivery) {
+      conditions.push(eq(campaignRecipients.status, query.delivery));
+    } else if (query.status && query.status !== 'all') {
       conditions.push(sql`(${effectiveStatusExpr}) = ${query.status}`);
     }
 
     if (query.search?.trim()) {
       const pattern = `%${query.search.trim().replace(/[\\%_]/g, '\\$&')}%`;
-      conditions.push(sql`concat_ws(' ', ${leads.email}, ${leads.firstName}, ${leads.company}, ${senderAccounts.fromEmail}) ILIKE ${pattern}`);
+      conditions.push(sql`concat_ws(' ', ${leads.email}, ${leads.firstName}, ${leads.company}, ${senderAccounts.fromEmail}, ${campaignRecipients.errorMessage}, ${campaignRecipients.waitReason}) ILIKE ${pattern}`);
     }
 
     const rows = await this.infra.db
       .select({
         id: campaignRecipients.id,
         leadId: campaignRecipients.leadId,
-        status: effectiveStatusExpr,
+        status: query.delivery ? campaignRecipients.status : effectiveStatusExpr,
         errorMessage: campaignRecipients.errorMessage,
         scheduledSendAt: campaignRecipients.scheduledSendAt,
         nextAttemptAt: campaignRecipients.nextAttemptAt,
@@ -273,7 +284,7 @@ export class CampaignsService {
     const items = hasMore ? rows.slice(0, limit) : rows;
     const nextCursor = hasMore ? items[items.length - 1].id : null;
 
-    const counts = items.length
+    const counts = items.length && !query.delivery
       ? await this.infra.pool.query(
           `SELECT recipient_id,
             count(*) FILTER (WHERE event_type='open' AND classification='human')::int AS "openCount",
@@ -975,8 +986,12 @@ export class CampaignsController {
 
   @Post(':id/retry-failed')
   retryFailed(@WorkspaceMemberParam() member: WorkspaceMember, @Param('id') id: string, @Body() body: unknown) {
-    const { recipientId } = parseWithZod(z.object({ recipientId: z.string().uuid() }), body);
-    return this.service.retryFailed(member.workspaceId, parseWithZod(z.string().uuid(), id), recipientId, executiveOwner(member));
+    const target = parseWithZod(z.union([
+      z.object({ recipientId: z.string().uuid() }).strict(),
+      z.object({ allFailed: z.literal(true) }).strict(),
+    ]), body);
+    return this.service.retryFailed(member.workspaceId, parseWithZod(z.string().uuid(), id),
+      'recipientId' in target ? target.recipientId : null, executiveOwner(member));
   }
 
   @Post(':id/verify-recipients')
@@ -1022,6 +1037,7 @@ export class CampaignsController {
     @Query('cursor') cursor?: string,
     @Query('limit') limit?: string,
     @Query('status') status?: string,
+    @Query('delivery') delivery?: string,
     @Query('search') search?: string,
   ) {
     const parsedCursor = parseWithZod(z.string().uuid().optional(), cursor);
@@ -1033,6 +1049,7 @@ export class CampaignsController {
         cursor: parsedCursor,
         limit: Number.isFinite(parsedLimit) ? parsedLimit : 50,
         status,
+        delivery: parseWithZod(z.enum(['failed', 'needs_review', 'skipped', 'queued', 'bounced']).optional(), delivery),
         search,
       },
       executiveOwner(member),

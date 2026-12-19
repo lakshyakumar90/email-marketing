@@ -1,5 +1,6 @@
 import {SequencePanel,SequenceTabs} from '../components/SequencePanel';
 import {OpenedList} from '../components/OpenedList';
+import { DeliveryDetails } from '../components/DeliveryDetails';
 import { MessageImport } from '../components/MessageImport';
 import { CustomMessages, ready, SavedMessages, type Message } from '../components/CustomMessages';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -787,7 +788,8 @@ export function CampaignsView() {
         </div>
 
         <section aria-label="Delivery status" className="rounded-lg border p-3 text-sm">
-          {selectedCampaign.enabledSenderCount ?? campaignSenders.filter(s=>s?.isActive).length} enabled senders · {selectedCampaign.pendingCount ?? 0} queued · {selectedCampaign.failedCount ?? 0} failed or under review · {selectedCampaign.skippedCount ?? 0} skipped
+          <DeliveryDetails key={selectedCampaign.id} campaign={selectedCampaign} refresh={refreshCampaigns}
+            enabled={selectedCampaign.enabledSenderCount ?? campaignSenders.filter(s=>s?.isActive).length} />
           {queueNote(selectedCampaign)}
         </section>
         {/* Campaign KPI Summary */}
